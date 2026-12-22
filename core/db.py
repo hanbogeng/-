@@ -1,0 +1,420 @@
+# -*- coding: utf-8 -*-
+"""工程数据库（SQLite）访问层。
+
+一个监测工程对应一个 .db 文件，报表等产物默认输出到该文件所在目录。
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import os
+import sqlite3
+from typing import Any, Dict, List, Optional, Tuple
+
+from .importer import ParsedWorkbook
+from .validators import point_seq
+
+DEFAULT_META: Dict[str, str] = {
+    "name": "",
+    "weather": "多云",
+    "observer": "XXX",
+    "calculator": "XXX",
+    "checker": "XXX",
+    "recorder": "XXX",
+    "leader": "黄涛",
+    "unit": "XXXX有限责任公司",
+    "missing_policy": "carry",
+    "schema_version": "1",
+}
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+CREATE TABLE IF NOT EXISTS rounds (
+    round_no INTEGER PRIMARY KEY,
+    obs_date TEXT
+);
+CREATE TABLE IF NOT EXISTS points (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS h_values (
+    point_id INTEGER NOT NULL,
+    round_no INTEGER NOT NULL,
+    x REAL,
+    y REAL,
+    PRIMARY KEY (point_id, round_no),
+    FOREIGN KEY (point_id) REFERENCES points(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS v_values (
+    point_id INTEGER NOT NULL,
+    round_no INTEGER NOT NULL,
+    h REAL,
+    PRIMARY KEY (point_id, round_no),
+    FOREIGN KEY (point_id) REFERENCES points(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS marks (
+    type TEXT NOT NULL,
+    round_no INTEGER NOT NULL,
+    point TEXT NOT NULL,
+    note TEXT,
+    marked_at TEXT,
+    PRIMARY KEY (type, round_no, point)
+);
+"""
+
+
+class ProjectError(Exception):
+    pass
+
+
+class ProjectDB:
+    def __init__(self, path: str, init_schema: bool = True):
+        self.path = os.path.abspath(path)
+        self.conn = sqlite3.connect(self.path)
+        try:
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA foreign_keys = ON")
+            if init_schema:
+                self._init_schema()
+        except Exception:
+            self.conn.close()
+            raise
+
+    def _init_schema(self):
+        try:
+            self.conn.executescript(_SCHEMA)
+            self.conn.commit()
+        except Exception:
+            raise
+
+    # ------------------------------------------------------------------ meta
+    def get_meta(self) -> Dict[str, str]:
+        meta = dict(DEFAULT_META)
+        for row in self.conn.execute("SELECT key, value FROM meta"):
+            meta[row["key"]] = row["value"] if row["value"] is not None else ""
+        return meta
+
+    def get_meta_value(self, key: str, default: str = "") -> str:
+        row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        if row is None or row["value"] is None:
+            return default
+        return row["value"]
+
+    def set_meta(self, updates: Dict[str, Any]):
+        with self.conn:
+            for k, v in updates.items():
+                self.conn.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(k), "" if v is None else str(v)),
+                )
+
+    def is_initialized(self) -> bool:
+        meta = self.get_meta()
+        return bool(meta.get("name"))
+
+    # ---------------------------------------------------------------- project
+    @classmethod
+    def create(cls, path: str, name: str) -> "ProjectDB":
+        path = os.path.abspath(path)
+        parent = os.path.dirname(path)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        if os.path.exists(path):
+            os.remove(path)
+        db = cls(path)
+        now = _dt.datetime.now().isoformat(timespec="seconds")
+        meta = dict(DEFAULT_META)
+        meta.update({"name": name.strip(), "created_at": now, "updated_at": now})
+        db.set_meta(meta)
+        return db
+
+    @classmethod
+    def open(cls, path: str) -> "ProjectDB":
+        """打开已有工程；不会向非工程数据库写入任何表结构。"""
+        if not os.path.isfile(path):
+            raise ProjectError("工程文件不存在")
+        try:
+            db = cls(path, init_schema=False)
+        except sqlite3.DatabaseError as exc:
+            raise ProjectError(f"无法打开工程数据库：{exc}") from exc
+        try:
+            row = db.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='meta'"
+            ).fetchone()
+            if row is None:
+                raise ProjectError("所选文件不是有效的监测工程数据库（缺少工程信息）")
+            db._init_schema()
+            if not db.is_initialized():
+                raise ProjectError("所选文件不是有效的监测工程数据库（缺少工程信息）")
+        except ProjectError:
+            db.close()
+            raise
+        except sqlite3.DatabaseError as exc:
+            db.close()
+            raise ProjectError(f"无法打开工程数据库：{exc}") from exc
+        return db
+
+    def close(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+    def touch(self):
+        self.set_meta({"updated_at": _dt.datetime.now().isoformat(timespec="seconds")})
+
+    # ---------------------------------------------------------------- points
+    def ensure_point(self, name: str) -> int:
+        row = self.conn.execute("SELECT id FROM points WHERE name=?", (name,)).fetchone()
+        if row:
+            return int(row["id"])
+        cur = self.conn.execute(
+            "INSERT INTO points(name, seq) VALUES(?, ?)", (name, point_seq(name))
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def points(self) -> List[str]:
+        rows = self.conn.execute("SELECT name FROM points ORDER BY seq, id").fetchall()
+        return [r["name"] for r in rows]
+
+    def max_point_seq(self) -> int:
+        names = self.points()
+        return max([point_seq(n) for n in names], default=0)
+
+    # ---------------------------------------------------------------- rounds
+    def ensure_round(self, round_no: int):
+        self.conn.execute(
+            "INSERT OR IGNORE INTO rounds(round_no, obs_date) VALUES(?, NULL)", (int(round_no),)
+        )
+
+    def set_round_date(self, round_no: int, date_iso: Optional[str]):
+        self.ensure_round(round_no)
+        self.conn.execute(
+            "UPDATE rounds SET obs_date=? WHERE round_no=?", (date_iso or None, int(round_no))
+        )
+        self.conn.commit()
+
+    def db_dates(self) -> Dict[int, str]:
+        out: Dict[int, str] = {}
+        for row in self.conn.execute("SELECT round_no, obs_date FROM rounds"):
+            if row["obs_date"]:
+                out[int(row["round_no"])] = str(row["obs_date"])
+        return out
+
+    def max_round(self) -> int:
+        vals = [0]
+        for table in ("rounds", "h_values", "v_values"):
+            row = self.conn.execute(f"SELECT MAX(round_no) AS m FROM {table}").fetchone()
+            if row and row["m"] is not None:
+                vals.append(int(row["m"]))
+        return max(vals)
+
+    def rounds_overview(self) -> List[Tuple[int, Optional[str]]]:
+        dates = self.db_dates()
+        return [(k, dates.get(k)) for k in range(1, self.max_round() + 1)]
+
+    def last_date(self) -> Optional[_dt.date]:
+        dates = self.db_dates()
+        if not dates:
+            return None
+        try:
+            return _dt.date.fromisoformat(dates[max(dates)])
+        except Exception:
+            return None
+
+    # ---------------------------------------------------------------- values
+    def load_h_raw(self) -> Dict[str, Dict[int, Tuple[Optional[float], Optional[float]]]]:
+        out: Dict[str, Dict[int, Tuple[Optional[float], Optional[float]]]] = {}
+        sql = ("SELECT p.name AS name, v.round_no AS round_no, v.x AS x, v.y AS y "
+               "FROM h_values v JOIN points p ON p.id = v.point_id")
+        for row in self.conn.execute(sql):
+            out.setdefault(row["name"], {})[int(row["round_no"])] = (row["x"], row["y"])
+        return out
+
+    def load_v_raw(self) -> Dict[str, Dict[int, Optional[float]]]:
+        out: Dict[str, Dict[int, Optional[float]]] = {}
+        sql = ("SELECT p.name AS name, v.round_no AS round_no, v.h AS h "
+               "FROM v_values v JOIN points p ON p.id = v.point_id")
+        for row in self.conn.execute(sql):
+            out.setdefault(row["name"], {})[int(row["round_no"])] = row["h"]
+        return out
+
+    def locate_h_pair(self, point: str, round_no: int) -> Tuple[Optional[float], Optional[float]]:
+        row = self.conn.execute(
+            "SELECT v.x AS x, v.y AS y FROM h_values v JOIN points p ON p.id=v.point_id "
+            "WHERE p.name=? AND v.round_no=?",
+            (point, round_no),
+        ).fetchone()
+        if row is None:
+            return None, None
+        return row["x"], row["y"]
+
+    def set_h_component(self, point: str, round_no: int, comp: str, value: Optional[float]):
+        pid = self.ensure_point(point)
+        x, y = self.locate_h_pair(point, round_no)
+        if comp == "x":
+            x = value
+        else:
+            y = value
+        if x is None and y is None:
+            self.conn.execute(
+                "DELETE FROM h_values WHERE point_id=? AND round_no=?", (pid, int(round_no))
+            )
+        else:
+            self.ensure_round(round_no)
+            self.conn.execute(
+                "INSERT INTO h_values(point_id, round_no, x, y) VALUES(?,?,?,?) "
+                "ON CONFLICT(point_id, round_no) DO UPDATE SET x=excluded.x, y=excluded.y",
+                (pid, int(round_no), x, y),
+            )
+        self.conn.commit()
+        self.touch()
+
+    def set_v_value(self, point: str, round_no: int, value: Optional[float]):
+        pid = self.ensure_point(point)
+        if value is None:
+            self.conn.execute(
+                "DELETE FROM v_values WHERE point_id=? AND round_no=?", (pid, int(round_no))
+            )
+            self.conn.commit()
+            self.touch()
+            return
+        self.ensure_round(round_no)
+        self.conn.execute(
+            "INSERT INTO v_values(point_id, round_no, h) VALUES(?,?,?) "
+            "ON CONFLICT(point_id, round_no) DO UPDATE SET h=excluded.h",
+            (pid, int(round_no), float(value)),
+        )
+        self.conn.commit()
+        self.touch()
+
+    # ---------------------------------------------------------------- marks
+    def get_marks(self) -> Dict[Tuple[str, int, str], str]:
+        out: Dict[Tuple[str, int, str], str] = {}
+        for row in self.conn.execute("SELECT type, round_no, point, note FROM marks"):
+            out[(row["type"], int(row["round_no"]), row["point"])] = row["note"] or ""
+        return out
+
+    def set_mark(self, kind: str, round_no: int, point: str, note: str = ""):
+        now = _dt.datetime.now().isoformat(timespec="seconds")
+        self.conn.execute(
+            "INSERT INTO marks(type, round_no, point, note, marked_at) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(type, round_no, point) DO UPDATE SET note=excluded.note, marked_at=excluded.marked_at",
+            (kind, int(round_no), point, note or "", now),
+        )
+        self.conn.commit()
+        self.touch()
+
+    def remove_mark(self, kind: str, round_no: int, point: str):
+        self.conn.execute(
+            "DELETE FROM marks WHERE type=? AND round_no=? AND point=?",
+            (kind, int(round_no), point),
+        )
+        self.conn.commit()
+        self.touch()
+
+    # ------------------------------------------------------ bulk data replace
+    def clear_all_data(self, clear_marks: bool = True):
+        with self.conn:
+            self.conn.execute("DELETE FROM h_values")
+            self.conn.execute("DELETE FROM v_values")
+            self.conn.execute("DELETE FROM rounds")
+            self.conn.execute("DELETE FROM points")
+            if clear_marks:
+                self.conn.execute("DELETE FROM marks")
+
+    def replace_all(self, parsed: ParsedWorkbook, policy: Optional[str] = None):
+        """用导入结果整体替换工程数据。"""
+        h = parsed.h or {}
+        v = parsed.v or {}
+        names = sorted(set(h.keys()) | set(v.keys()), key=point_seq)
+        max_obs = max(parsed.h_max_obs, parsed.v_max_obs)
+        with self.conn:
+            self.conn.execute("DELETE FROM marks")
+            self.conn.execute("DELETE FROM h_values")
+            self.conn.execute("DELETE FROM v_values")
+            self.conn.execute("DELETE FROM rounds")
+            self.conn.execute("DELETE FROM points")
+            id_map: Dict[str, int] = {}
+            for name in names:
+                cur = self.conn.execute(
+                    "INSERT INTO points(name, seq) VALUES(?, ?)", (name, point_seq(name))
+                )
+                id_map[name] = int(cur.lastrowid)
+            for k in range(1, max_obs + 1):
+                d = parsed.dates.get(k)
+                self.conn.execute(
+                    "INSERT INTO rounds(round_no, obs_date) VALUES(?, ?)", (k, d)
+                )
+            for name, mp in h.items():
+                pid = id_map[name]
+                for k, (x, y) in mp.items():
+                    self.conn.execute(
+                        "INSERT INTO h_values(point_id, round_no, x, y) VALUES(?,?,?,?)",
+                        (pid, int(k), float(x), float(y)),
+                    )
+            for name, mp in v.items():
+                pid = id_map[name]
+                for k, hv in mp.items():
+                    self.conn.execute(
+                        "INSERT INTO v_values(point_id, round_no, h) VALUES(?,?,?)",
+                        (pid, int(k), float(hv)),
+                    )
+        if policy in ("carry", "blank"):
+            self.set_meta({"missing_policy": policy})
+        self.touch()
+
+    def add_manual_round(
+        self,
+        round_no: int,
+        date_iso: Optional[str],
+        rows: List[Dict[str, Any]],
+    ):
+        """新增一次人工输入的观测。
+
+        rows: [{'point': str, 'x': float|None, 'y': float|None, 'h': float|None}, ...]
+        X/Y 必须成对（调用方已校验）；新建点位同时写入 points。
+        """
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO rounds(round_no, obs_date) VALUES(?, ?) "
+                "ON CONFLICT(round_no) DO UPDATE SET obs_date=excluded.obs_date",
+                (int(round_no), date_iso or None),
+            )
+            for row in rows:
+                name = row["point"]
+                cur = self.conn.execute("SELECT id FROM points WHERE name=?", (name,)).fetchone()
+                if cur:
+                    pid = int(cur["id"])
+                else:
+                    c = self.conn.execute(
+                        "INSERT INTO points(name, seq) VALUES(?, ?)", (name, point_seq(name))
+                    )
+                    pid = int(c.lastrowid)
+                x, y, hv = row.get("x"), row.get("y"), row.get("h")
+                if x is not None and y is not None:
+                    self.conn.execute(
+                        "INSERT INTO h_values(point_id, round_no, x, y) VALUES(?,?,?,?) "
+                        "ON CONFLICT(point_id, round_no) DO UPDATE SET x=excluded.x, y=excluded.y",
+                        (pid, int(round_no), float(x), float(y)),
+                    )
+                if hv is not None:
+                    self.conn.execute(
+                        "INSERT INTO v_values(point_id, round_no, h) VALUES(?,?,?) "
+                        "ON CONFLICT(point_id, round_no) DO UPDATE SET h=excluded.h",
+                        (pid, int(round_no), float(hv)),
+                    )
+        self.touch()
+
+    # ---------------------------------------------------------------- stats
+    def has_any_data(self) -> bool:
+        row = self.conn.execute("SELECT COUNT(*) AS c FROM h_values").fetchone()
+        if row and row["c"]:
+            return True
+        row = self.conn.execute("SELECT COUNT(*) AS c FROM v_values").fetchone()
+        return bool(row and row["c"])

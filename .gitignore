@@ -1,0 +1,86 @@
+# ============================================================
+# 检测报表生成 — Git 忽略规则
+# ============================================================
+
+# ---- Python 缓存与编译产物 ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---- 虚拟环境与依赖目录 ----
+.venv/
+venv/
+env/
+ENV/
+.conda/
+*.whl
+
+# ---- 敏感信息：密钥 / 令牌 / 含 API Key 的本地配置（不要上传） ----
+.env
+.env.*
+!.env.example
+env.local
+*.local
+secrets.json
+secrets.*
+secret.*
+*secret*.json
+config.local.*
+settings.local.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.token
+*api_key*
+*apikey*
+*api-key*
+credentials.json
+credentials*.json
+*credential*
+.netrc
+.htpasswd
+
+# ---- WorkBuddy 工作区数据 / IDE / 系统文件 ----
+.workbuddy/
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+*.lnk
+
+# ---- 运行期数据与输出产物 ----
+# 工程数据库（.db）保存用户监测数据，属于本地数据，不随源码上传
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+# 生成的监测报表 / 临时 Excel（samples 下的示例数据保留）
+*.xlsx
+*.xlsm
+*.csv
+!samples/*.xlsx
+!samples/*.csv
+~$*.xlsx
+~$*.docx
+~$*.pptx
+*.log
+*.tmp
+*.bak
+_tmp_*/
+_temp_*/

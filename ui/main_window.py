@@ -1,0 +1,538 @@
+# -*- coding: utf-8 -*-
+"""主窗口、工程管理入口与整体交互流程。"""
+from __future__ import annotations
+
+import datetime as _dt
+import os
+import traceback
+from typing import List, Optional
+
+from PyQt5.QtCore import QSettings, QSize, Qt, QUrl
+from PyQt5.QtGui import QDesktopServices, QFont, QFontMetrics
+from PyQt5.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QProgressDialog,
+    QPushButton,
+    QTabBar,
+    QTabWidget,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.calculator import CalcEngine
+from core.db import ProjectDB
+from core.importer import (
+    missing_items,
+    new_point_messages,
+    parse_workbook,
+)
+from core.report_writer import generate_report
+from ui.dialogs import (
+    ErrorListDialog,
+    ManualInputDialog,
+    MissingPolicyDialog,
+    NewProjectDialog,
+    ReportDoneDialog,
+    SettingsDialog,
+)
+from ui.pages import CalcPage, DataPage, ExportPage, OverviewPage
+
+
+class _TabBar(QTabBar):
+    """按粗体文字实际宽度计算标签尺寸，避免高 DPI 缩放下文字左右被裁切。"""
+
+    _PAD_H = 28          # 文字左右留白
+    _MIN_W = 108
+    _MIN_H = 44
+
+    def _metrics(self) -> QFontMetrics:
+        f = QFont(self.font())
+        f.setBold(True)  # 选中标签为粗体，按较宽的粗体计算
+        return QFontMetrics(f)
+
+    def tabSizeHint(self, index: int) -> QSize:
+        text = self.tabText(index)
+        fm = self._metrics()
+        w = max(self._MIN_W, fm.horizontalAdvance(text) + 2 * self._PAD_H)
+        h = max(self._MIN_H, fm.height() + 20)
+        return QSize(w, h)
+
+    def minimumTabSizeHint(self, index: int) -> QSize:
+        return self.tabSizeHint(index)
+
+
+class ProjectHubDialog(QDialog):
+    """启动页：新建/打开监测工程、最近工程列表。"""
+
+    def __init__(self, controller):
+        super().__init__()
+        self.controller = controller
+        self.setWindowTitle("检测报表生成 — 监测工程管理")
+        self.setMinimumSize(620, 460)
+        self._recent: List[str] = []
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 24, 28, 20)
+        root.setSpacing(12)
+
+        title = QLabel("检测报表生成")
+        title.setStyleSheet("font-size: 18pt; font-weight: 700; color: #12325c;")
+        root.addWidget(title)
+        sub = QLabel("地灾监测数据管理 · 自动计算 · 水平/竖向位移监测报表输出")
+        sub.setObjectName("muted")
+        root.addWidget(sub)
+
+        recent_head = QLabel("最近工程")
+        recent_head.setObjectName("sectionTitle")
+        root.addWidget(recent_head)
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(self._open_selected)
+        root.addWidget(self.list, 1)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        new_btn = QPushButton("新建监测工程")
+        new_btn.setObjectName("primaryBtn")
+        new_btn.clicked.connect(self.controller.action_new_project)
+        open_btn = QPushButton("打开工程文件…")
+        open_btn.clicked.connect(self.controller.action_open_project)
+        remove_btn = QPushButton("移除记录")
+        remove_btn.clicked.connect(self._remove_selected)
+        row.addWidget(new_btn)
+        row.addWidget(open_btn)
+        row.addWidget(remove_btn)
+        row.addStretch(1)
+        quit_btn = QPushButton("退出")
+        quit_btn.clicked.connect(self.reject)
+        row.addWidget(quit_btn)
+        root.addLayout(row)
+
+        tip = QLabel("工程数据保存在 .db 工程文件中；创建工程后，所有输入、修改与异常标记都会自动持久化。")
+        tip.setObjectName("muted")
+        tip.setWordWrap(True)
+        root.addWidget(tip)
+
+    def refresh(self):
+        self._recent = self.controller.recent_paths()
+        self.list.clear()
+        if not self._recent:
+            item = QListWidgetItem("暂无最近工程，请点击“新建监测工程”开始。")
+            item.setFlags(Qt.NoItemFlags)
+            self.list.addItem(item)
+            return
+        for path in self._recent:
+            name = os.path.basename(path)
+            try:
+                db = ProjectDB.open(path)
+                name = db.get_meta().get("name", name) or name
+                db.close()
+            except Exception:
+                pass
+            it = QListWidgetItem(f"{name}\n{path}")
+            it.setData(Qt.UserRole, path)
+            it.setToolTip(path)
+            self.list.addItem(it)
+
+    def _selected_path(self) -> Optional[str]:
+        it = self.list.currentItem()
+        if it is None:
+            return None
+        path = it.data(Qt.UserRole)
+        return str(path) if path else None
+
+    def _open_selected(self, item: QListWidgetItem = None):
+        path = item.data(Qt.UserRole) if item is not None else self._selected_path()
+        if path:
+            self.controller.open_project_path(str(path))
+
+    def _remove_selected(self):
+        path = self._selected_path()
+        if not path:
+            return
+        self.controller.remove_recent(path)
+        self.refresh()
+
+
+class AppController:
+    def __init__(self):
+        self.settings = QSettings("JCReportTool", "检测报表生成")
+        self.hub = ProjectHubDialog(self)
+        self.windows: List["MainWindow"] = []
+
+    # ------------------------------------------------------------ recent
+    def recent_paths(self) -> List[str]:
+        raw = self.settings.value("recentPaths", [])
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, list):
+            raw = []
+        result = []
+        for p in raw:
+            p = str(p)
+            if p and os.path.isfile(p) and p not in result:
+                result.append(p)
+        return result[:8]
+
+    def _add_recent(self, path: str):
+        path = os.path.abspath(path)
+        items = [path] + [p for p in self.recent_paths() if os.path.abspath(p) != path]
+        self.settings.setValue("recentPaths", items[:8])
+
+    def remove_recent(self, path: str):
+        items = [p for p in self.recent_paths() if os.path.abspath(p) != os.path.abspath(path)]
+        self.settings.setValue("recentPaths", items)
+
+    # ------------------------------------------------------------ actions
+    def start(self):
+        self.hub.refresh()
+        self.hub.show()
+
+    def action_new_project(self):
+        dlg = NewProjectDialog(self.hub)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        try:
+            db = ProjectDB.create(dlg.project_path, dlg.project_name)
+            db.close()
+        except Exception as exc:
+            QMessageBox.critical(self.hub, "创建失败", f"创建监测工程失败：\n{exc}")
+            return
+        self._add_recent(dlg.project_path)
+        self.open_project_window(dlg.project_path)
+
+    def action_open_project(self):
+        start_dir = os.path.dirname(self.recent_paths()[0]) if self.recent_paths() else os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(
+            self.hub, "打开监测工程", start_dir, "监测工程数据库 (*.db)")
+        if path:
+            self.open_project_path(path)
+
+    def open_project_path(self, path: str):
+        try:
+            db = ProjectDB.open(path)
+            db.close()
+        except Exception as exc:
+            QMessageBox.critical(self.hub, "无法打开工程", str(exc))
+            return
+        self._add_recent(path)
+        self.open_project_window(path)
+
+    def open_project_window(self, path: str):
+        try:
+            win = MainWindow(path, self)
+        except Exception as exc:
+            QMessageBox.critical(self.hub, "打开失败", f"打开监测工程失败：\n{exc}")
+            return
+        self.windows.append(win)
+        self.hub.hide()
+        win.show()
+
+    def on_window_closed(self, win: "MainWindow"):
+        if win in self.windows:
+            self.windows.remove(win)
+        self.hub.refresh()
+        self.hub.show()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, db_path: str, controller: AppController):
+        super().__init__()
+        self.controller = controller
+        self.db = ProjectDB.open(db_path)
+        self.meta = self.db.get_meta()
+        self.project_dir = os.path.dirname(self.db.path)
+        self.engine = CalcEngine(self.db)
+        self.setWindowTitle(f"{self.meta.get('name', '监测工程')} - 检测报表生成")
+        self.resize(1440, 900)
+        self.setMinimumSize(1180, 720)
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # ---------------- 顶部栏（左上角：数据输入）
+        header = QFrame()
+        header.setObjectName("headerBar")
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(20, 10, 20, 10)
+        hl.setSpacing(12)
+
+        self.data_btn = QToolButton()
+        self.data_btn.setObjectName("dataInputBtn")
+        self.data_btn.setText("数据输入  ▾")
+        self.data_btn.setPopupMode(QToolButton.InstantPopup)
+        self.data_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        menu = QMenu(self.data_btn)
+        act_manual = menu.addAction("手动输入（新增一次观测）…")
+        act_import = menu.addAction("输入表格（从 Excel 导入）…")
+        act_manual.triggered.connect(self.action_manual_input)
+        act_import.triggered.connect(self.action_import_table)
+        self.data_btn.setMenu(menu)
+        hl.addWidget(self.data_btn)
+
+        self.settings_btn = QPushButton("工程设置")
+        self.settings_btn.clicked.connect(self.open_settings)
+        hl.addWidget(self.settings_btn)
+        hl.addStretch(1)
+
+        right = QVBoxLayout()
+        right.setSpacing(0)
+        self.project_label = QLabel(self.meta.get("name", ""))
+        self.project_label.setObjectName("projectName")
+        self.project_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.path_label = QLabel(self.db.path)
+        self.path_label.setObjectName("muted")
+        self.path_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        right.addWidget(self.project_label)
+        right.addWidget(self.path_label)
+        hl.addLayout(right)
+        root.addWidget(header)
+
+        # ---------------- 页面
+        body = QWidget()
+        body.setObjectName("pageRoot")
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(14, 4, 14, 8)
+        bl.setSpacing(0)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.setTabBar(_TabBar(self.tabs))
+        self.tabs.tabBar().setElideMode(Qt.ElideNone)
+        self.tabs.tabBar().setExpanding(False)
+        self.overview_page = OverviewPage(self)
+        self.data_page = DataPage(self)
+        self.calc_page = CalcPage(self)
+        self.export_page = ExportPage(self)
+        self.tabs.addTab(self.overview_page, "工程概览")
+        self.tabs.addTab(self.data_page, "数据汇总")
+        self.tabs.addTab(self.calc_page, "计算核对")
+        self.tabs.addTab(self.export_page, "报表输出")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        bl.addWidget(self.tabs, 1)
+        root.addWidget(body, 1)
+
+        self.statusBar().showMessage("就绪")
+        self._refresh_all_pages()
+
+    # ------------------------------------------------------------ helpers
+    def _update_header(self):
+        self.meta = self.db.get_meta()
+        self.project_label.setText(self.meta.get("name", ""))
+        self.path_label.setText(self.db.path)
+        self.setWindowTitle(f"{self.meta.get('name', '监测工程')} - 检测报表生成")
+
+    def _refresh_all_pages(self):
+        self._update_header()
+        self.overview_page.refresh()
+        self.data_page.refresh()
+        self.calc_page.refresh(preserve=False)
+        self.export_page.refresh()
+
+    def _on_tab_changed(self, index: int):
+        if index == 0:
+            self.overview_page.refresh()
+        elif index == 2 and self.calc_page.dirty:
+            self.calc_page.refresh(preserve=True)
+        elif index == 3:
+            self.export_page.refresh()
+        elif index == 1:
+            # 从其他页面返回时刷新（例如外部替换后）
+            pass
+
+    def show_tab(self, index: int):
+        self.tabs.setCurrentIndex(index)
+
+    def on_data_edited(self):
+        """数据汇总中直接修改单元格/日期后调用。"""
+        self.engine = CalcEngine(self.db)
+        self.overview_page.refresh()
+        self.data_page.refresh_styles()
+        self.calc_page.dirty = True
+        self.export_page.dirty = True
+        self.statusBar().showMessage("已保存修改并重新计算。", 6000)
+
+    def reload_after_mark(self, message: str):
+        self.engine = CalcEngine(self.db)
+        self.calc_page.refresh(preserve=True)
+        self.overview_page.refresh()
+        self.export_page.dirty = True
+        self.statusBar().showMessage(message, 6000)
+
+    def _after_bulk_change(self, message: str, switch_to: int = 1):
+        self.engine = CalcEngine(self.db)
+        self._refresh_all_pages()
+        if switch_to is not None:
+            self.tabs.setCurrentIndex(switch_to)
+        self.statusBar().showMessage(message, 8000)
+
+    # ------------------------------------------------------------ data input
+    def action_manual_input(self):
+        points = self.db.points()
+        next_round = self.db.max_round() + 1
+        last = self.db.last_date()
+        default_date = (last + _dt.timedelta(days=1)) if last else _dt.date.today()
+        dlg = ManualInputDialog(self, points, next_round, default_date, self.engine.policy)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        rows = dlg.rows_result
+        if not rows:
+            QMessageBox.information(self, "提示", "本次没有可保存的数据。")
+            return
+        try:
+            self.db.add_manual_round(next_round, dlg.result_date, rows)
+        except Exception as exc:
+            QMessageBox.critical(self, "保存失败", f"保存本次观测失败：\n{exc}")
+            return
+        self._after_bulk_change(f"已保存第{next_round}次观测，并自动重新计算。", switch_to=1)
+
+    def action_import_table(self):
+        start_dir = self.project_dir if os.path.isdir(self.project_dir) else os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择监测数据 Excel 表格", start_dir, "Excel 工作簿 (*.xlsx *.xlsm)")
+        if not path:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            parsed = parse_workbook(path)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "读取失败", f"读取 Excel 文件失败：\n{exc}")
+            return
+        QApplication.restoreOverrideCursor()
+
+        if parsed.issues:
+            rows = [i.as_row() for i in parsed.issues]
+            intro = (
+                f"在导入表格中发现 {len(rows)} 处不合法字符或格式问题，已取消导入。\n"
+                "请按“工作表 / 单元格 / 点位 / 观测期次”定位并修正后重新导入：\n"
+                "（坐标/高程只允许非负数字与小数点，不能包含字母、正负号、空格等字符）"
+            )
+            dlg = ErrorListDialog(
+                self, "存在不合法数据", intro,
+                ["工作表", "单元格", "点位", "观测期次", "原始内容", "问题"],
+                rows, width=1040, height=520)
+            dlg.exec_()
+            return
+
+        if not (parsed.h or parsed.v):
+            QMessageBox.warning(self, "无法导入", "文件中没有可导入的监测数据（未找到任何点位数据）。")
+            return
+
+        if self.db.has_any_data():
+            ret = QMessageBox.question(
+                self, "覆盖确认",
+                "当前工程已有监测数据，导入表格将覆盖现有全部监测数据及异常标记，是否继续？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ret != QMessageBox.Yes:
+                return
+
+        hc = parsed.h_max_obs if parsed.h is not None else None
+        vc = parsed.v_max_obs if parsed.v is not None else None
+        hp = len(parsed.h or {})
+        vp = len(parsed.v or {})
+        main_n = max([x for x in (hc, vc) if x is not None], default=0)
+        lines = [f"已检测到 {main_n} 次观测。"]
+        if hc is not None:
+            lines.append(f"· 水平位移监测数据：{hc} 次观测，{hp} 个监测点")
+        if vc is not None:
+            lines.append(f"· 竖向位移监测数据：{vc} 次观测，{vp} 个监测点")
+        if parsed.warnings:
+            lines.append("")
+            lines.extend(parsed.warnings[:4])
+        QMessageBox.information(self, "检测到观测次数", "\n".join(lines))
+
+        new_msgs = new_point_messages(parsed)
+        if new_msgs:
+            QMessageBox.information(
+                self, "发现新增监测点",
+                "\n".join(new_msgs) + "\n\n新增点以其第一次开始监测的观测值作为初始值（起算）。")
+
+        miss = missing_items(parsed)
+        policy = self.engine.policy
+        if miss:
+            dlg = MissingPolicyDialog(self, miss, policy)
+            if dlg.exec_() != QDialog.Accepted:
+                return
+            policy = dlg.policy
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.db.replace_all(parsed, policy)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "导入失败", f"写入工程数据库失败：\n{exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        self._after_bulk_change(
+            f"导入完成：水平位移 {hc if hc is not None else 0} 次、竖向位移 {vc if vc is not None else 0} 次观测。",
+            switch_to=1)
+
+    # ------------------------------------------------------------ settings
+    def open_settings(self):
+        dlg = SettingsDialog(self, self.meta)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        self.db.set_meta(dlg.result_meta)
+        self.db.touch()
+        self.engine = CalcEngine(self.db)
+        self._refresh_all_pages()
+        self.statusBar().showMessage("工程设置已保存。", 6000)
+
+    # ------------------------------------------------------------ export
+    def run_export(self, start: int, end: int, path: str):
+        progress = QProgressDialog("正在生成监测报表，请稍候…", "", 0, 100, self)
+        progress.setCancelButton(None)
+        progress.setWindowTitle("生成监测报表")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setValue(0)
+        progress.show()
+        QApplication.processEvents()
+
+        def cb(done: int, total: int):
+            pct = int(done * 100 / max(1, total))
+            progress.setValue(min(100, pct))
+            progress.setLabelText(f"正在生成监测报表（{done}/{total} 期）…")
+            QApplication.processEvents()
+
+        try:
+            info = generate_report(self.db, path, start, end, progress_cb=cb)
+            progress.setValue(100)
+            progress.close()
+        except Exception as exc:
+            progress.close()
+            QMessageBox.critical(
+                self, "生成失败",
+                f"生成监测报表失败：\n{exc}\n\n{traceback.format_exc(limit=3)}")
+            return
+        self.export_page.refresh()
+        desc = (f"输出范围：第 {info.get('first_round')} 次 ～ 第 {info.get('last_round')} 次"
+                f"（水平位移 {info['h_blocks']} 期，竖向位移 {info['v_blocks']} 期）。\n"
+                f"工作表：水平位移监测报表、竖向位移监测报表。")
+        dlg = ReportDoneDialog(self, info["path"], desc)
+        dlg.exec_()
+        self.statusBar().showMessage(f"报表已生成：{info['path']}", 10000)
+
+    # ------------------------------------------------------------ close
+    def closeEvent(self, event):
+        try:
+            self.db.close()
+        except Exception:
+            pass
+        self.controller.on_window_closed(self)
+        super().closeEvent(event)
