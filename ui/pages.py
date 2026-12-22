@@ -164,8 +164,9 @@ class OverviewPage(QWidget):
             "换算至主滑方向位移 = X2×cos235° + Y2×cos145°；平均变化速率 = |换算位移| ÷（本次日期−该点首次观测日期）。\n"
             "竖向位移：本次位移 = 1000×(本次H−上次H)；累计位移 = 1000×(本次H−初始H)；"
             "平均变化速率 = |累计位移| ÷（本次日期−该点首次观测日期）。\n"
-            "新增点以其第一次开始监测的值为初始值并起算天数；第1次观测为初始值采集。缺失按“延续上次”时，"
-            "恢复观测首期以新观测值作初始值、累计位移延续此前数值。统计时最大累计位移保留 1 位小数、"
+            "新增点以其第一次开始监测的值为初始值并起算天数；第1次观测为初始值采集。点位中断后恢复观测的首期，"
+            "均以恢复后的首个观测值作为新初始值，累计位移保留中断前的数值并在此基础上继续累加（缺失期按工程设置显示“延续上次”或“留空”）。"
+            "统计时最大累计位移保留 1 位小数、"
             "最大平均变化速率保留 2 位小数，均按绝对值比较。"
         )
         calc_text.setWordWrap(True)
@@ -882,6 +883,10 @@ class CalcPage(QWidget):
         head.addWidget(hint, 1)
         root.addLayout(head)
         self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.setTabBar(AppTabBar(self.tabs, pad_h=28, min_w=140, min_h=40))
+        self.tabs.tabBar().setElideMode(Qt.ElideNone)
+        self.tabs.tabBar().setExpanding(False)
         self.h_panel = CalcPanel(main, "H")
         self.v_panel = CalcPanel(main, "V")
         self.tabs.addTab(self.h_panel, "水平位移计算结果")
@@ -943,7 +948,7 @@ class ExportPage(QWidget):
             "· 每期观测独立成表并分页，每期均打印初始值、本次/上次监测值、本次位移量、累计位移量、"
             "换算至主滑方向位移（水平）、平均变化速率及数据分析结论。\n"
             "· 选择“全部已有观测”输出全部期次；选择“第 X 次到第 Y 次”仅输出所选范围内的期次，"
-            "每期的累计位移仍以该点初始值起算（每期独立成表）。\n"
+            "每期的累计位移仍以该点当时的初始值起算（每期独立成表）。\n"
             "· 已标记异常的点位及其备注会写入对应期报表的“说明”中；缺失数据按工程当前策略（延续上次/留空）呈现。\n"
             "· 报表默认保存在工程文件所在目录，可在输出弹窗中修改保存路径。"
         )

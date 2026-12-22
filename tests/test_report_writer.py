@@ -402,6 +402,55 @@ class ReportWriterTests(unittest.TestCase):
         self.assertEqual([b[1] for b in vb], [2])
         self.assertEqual(vb[0][3], ["JC1", "JC2"])
 
+    def test_blank_policy_resumed_keeps_cumulative(self):
+        """留空策略：中断后恢复首期以新观测值为初始值、上次/本次位移留空、累计延续中断前值。"""
+        db = self._db("blank")
+        path = os.path.join(self.tmp, "blank_resume.xlsx")
+        generate_report(db, path, 1, 4)
+        wb = openpyxl.load_workbook(path)
+        ws_h = wb["水平位移监测报表"]
+        hb = find_blocks(ws_h, "水平位移监测数据报表")
+        by_round = {k: (r0, ds, pts) for r0, k, ds, pts in hb}
+        # 水平第 3 次：JC2 恢复首期
+        r0, ds, pts = by_round[3]
+        row = ds + pts.index("JC2")
+        self.assertEqual(ws_h.cell(row, 1).value, "JC2")
+        self.assertAlmostEqual(ws_h.cell(row, 2).value, 100.010, places=6)
+        self.assertAlmostEqual(ws_h.cell(row, 3).value, 200.010, places=6)
+        self.assertAlmostEqual(ws_h.cell(row, 4).value, 100.010, places=6)
+        self.assertAlmostEqual(ws_h.cell(row, 5).value, 200.010, places=6)
+        for c in (6, 7, 8, 9):
+            self.assertIsNone(ws_h.cell(row, c).value, f"col {c}")
+        self.assertAlmostEqual(ws_h.cell(row, 10).value, 0.0, places=6)
+        self.assertAlmostEqual(ws_h.cell(row, 11).value, 0.0, places=6)
+        self.assertAlmostEqual(ws_h.cell(row, 12).value, 0.0, places=6)
+        self.assertAlmostEqual(ws_h.cell(row, 13).value, 0.0, places=6)
+        note = ws_h.cell(ds + len(pts), 2).value
+        self.assertIn("JC2第3次观测恢复，初始值已更换，累计位移量延续恢复前的数值", note)
+        # 水平第 4 次：以第 3 次为新初始值继续累计
+        r0, ds, pts = by_round[4]
+        row4 = ds + pts.index("JC2")
+        self.assertAlmostEqual(ws_h.cell(row4, 2).value, 100.010, places=6)
+        self.assertAlmostEqual(ws_h.cell(row4, 6).value, 100.010, places=6)
+        self.assertAlmostEqual(ws_h.cell(row4, 8).value, 2.0, places=6)
+        self.assertAlmostEqual(ws_h.cell(row4, 10).value, 2.0, places=6)
+        self.assertAlmostEqual(ws_h.cell(row4, 11).value, 10.0, places=6)
+        # 竖向第 4 次：JC2 留空缺失后恢复首期
+        ws_v = wb["竖向位移监测报表"]
+        vb = find_blocks(ws_v, "竖向位移监测数据报表", 5)
+        by_v = {k: (r0, ds, pts) for r0, k, ds, pts in vb}
+        r0, ds, pts = by_v[4]
+        rv = ds + pts.index("JC2")
+        self.assertEqual(ws_v.cell(rv, 1).value, "JC2")
+        self.assertAlmostEqual(ws_v.cell(rv, 2).value, 39.980, places=6)
+        self.assertAlmostEqual(ws_v.cell(rv, 3).value, 39.980, places=6)
+        for c in (4, 5):
+            self.assertIsNone(ws_v.cell(rv, c).value, f"v col {c}")
+        self.assertAlmostEqual(ws_v.cell(rv, 6).value, -10.0, places=6)
+        self.assertAlmostEqual(ws_v.cell(rv, 7).value, 10.0 / 9.0, places=6)
+        note_v = ws_v.cell(ds + len(pts), 2).value
+        self.assertIn("JC2第4次观测恢复，初始值已更换，累计位移量延续恢复前的数值", note_v)
+
     def test_subset_range_and_marks(self):
         db = self._db("carry")
         db.set_mark("H", 4, "JC1", "疑似扰动")

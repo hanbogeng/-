@@ -21,13 +21,13 @@
   * 后期新增点以第一次开始监测的观测值作为初始值；该期报表仅打印初始值，
     从下一期起计算本次位移/累计位移/速率（“以其第一次开始监测起算”）。
     速率天数的起算日期同样是该点首次观测日期，而不是工程第1次观测日期。
-  * 已开始监测的点在后续某期缺失时，按工程设置：
-      - 延续上次（carry）：缺失期显示最近一次有效值，本次位移=0、累计位移延续；
-        缺失结束恢复观测的首期，以恢复首期观测值作为新的初始值，累计位移延续
-        缺失前的数值（中断期间的读数跳变不计入累计位移）；其后各期从新初始值
-        累计并叠加此前累计量。
-      - 留空（blank）：缺失期仅保留点号，不参与计算；恢复观测后仍以原初始值
-        计算累计位移，上次监测值取缺失前最近一次有效值。
+  * 已开始监测的点在后续某期缺失（中断）时：
+      - 缺失期按工程设置呈现：延续上次（carry）显示最近一次有效值，本次位移=0、
+        累计位移延续；留空（blank）仅保留点号，不参与计算。
+      - 两种策略下，中断后恢复观测的首期均以恢复后的首个观测值作为新的初始值，
+        上次监测值/本次位移留空，累计位移保留中断前的数值（中断期间的读数跳变
+        不计入累计位移）；其后各期以该恢复首期观测值为初始值计算本次位移与增量，
+        累计位移 = 中断前累计值 + 恢复后的增量。
   * 平均变化速率的天数基准为“本次观测日期 - 该点首次观测日期”；直接使用未修约
     的位移量除以天数（与 Excel 报表公式 =ABS(位移/天数) 一致）；显示时位移保留
     1 位小数、速率保留 2 位小数（四舍五入）；日期缺失或天数 ≤ 0 时速率无法计算。
@@ -201,9 +201,8 @@ class CalcEngine:
         obs = sorted(mp.keys())
         first = obs[0]
         out: Dict[int, HResult] = {}
-        # blank 策略：始终以首次观测为初始值
+        # 初始基准为首次观测；中断恢复后改为恢复首期的观测值
         orig_base = mp[first]
-        # carry 策略：维护当前分段基线、分段起始累计量、最近一次累计量
         baseline = orig_base
         seg_ox = seg_oy = 0.0
         last_cum_x = last_cum_y = 0.0
@@ -230,30 +229,9 @@ class CalcEngine:
                     last_obs_round = k
                     continue
 
-                if self.policy == "blank":
-                    # 留空策略：恢复后仍以最初观测为初始值计算累计位移
-                    prev = last_val
-                    inc_x = 1000.0 * (cur[0] - prev[0])
-                    inc_y = 1000.0 * (cur[1] - prev[1])
-                    cum_x = 1000.0 * (cur[0] - orig_base[0])
-                    cum_y = 1000.0 * (cur[1] - orig_base[1])
-                    proj = cum_x * COS_235 + cum_y * COS_145
-                    out[k] = HResult(
-                        point=pt, first_obs=first, status="ok",
-                        init_x=orig_base[0], init_y=orig_base[1],
-                        cur_x=cur[0], cur_y=cur[1],
-                        prev_x=prev[0], prev_y=prev[1],
-                        inc_x=inc_x, inc_y=inc_y, cum_x=cum_x, cum_y=cum_y,
-                        proj=proj, rate=self._rate_for(proj, first, k),
-                    )
-                    last_val = cur
-                    last_obs_round = k
-                    continue
-
-                # carry 策略
                 gap = last_obs_round is not None and k > last_obs_round + 1
                 if gap:
-                    # 缺失后恢复：本次观测成为新的初始值，累计位移延续缺失前数值
+                    # 中断后恢复：本次观测成为新的初始值，累计位移保留中断前的数值
                     seg_ox, seg_oy = last_cum_x, last_cum_y
                     baseline = cur
                     cum_x, cum_y = seg_ox, seg_oy
@@ -299,7 +277,7 @@ class CalcEngine:
                 else:
                     out[k] = HResult(
                         point=pt, first_obs=first, status="missing",
-                        init_x=orig_base[0], init_y=orig_base[1],
+                        init_x=baseline[0], init_y=baseline[1],
                     )
         return out
 
@@ -332,22 +310,9 @@ class CalcEngine:
                     last_obs_round = k
                     continue
 
-                if self.policy == "blank":
-                    prev = last_val
-                    inc_h = 1000.0 * (cur - prev)
-                    cum_h = 1000.0 * (cur - orig_base)
-                    out[k] = VResult(
-                        point=pt, first_obs=first, status="ok",
-                        init_h=orig_base, cur_h=cur, prev_h=prev,
-                        inc_h=inc_h, cum_h=cum_h,
-                        rate=self._rate_for(cum_h, first, k),
-                    )
-                    last_val = cur
-                    last_obs_round = k
-                    continue
-
                 gap = last_obs_round is not None and k > last_obs_round + 1
                 if gap:
+                    # 中断后恢复：本次观测成为新的初始值，累计位移保留中断前的数值
                     seg_off = last_cum
                     baseline = cur
                     out[k] = VResult(
@@ -380,7 +345,7 @@ class CalcEngine:
                 else:
                     out[k] = VResult(
                         point=pt, first_obs=first, status="missing",
-                        init_h=orig_base,
+                        init_h=baseline,
                     )
         return out
 

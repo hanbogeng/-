@@ -223,7 +223,9 @@ class SettingsDialog(QDialog):
         tip.setObjectName("tipBox")
         tl = QVBoxLayout(tip)
         tl.setContentsMargins(12, 9, 12, 9)
-        tl.addWidget(_hint("说明：缺失数据处理策略改变后，全部计算结果与报表将按新策略重新生成；已录入的原始数据不会被修改。"))
+        tl.addWidget(_hint("说明：缺失数据处理策略只影响缺失期的呈现方式（延续上次或留空）；点位中断后恢复观测的首期，"
+                           "均以恢复后的首个观测值作为新初始值，累计位移保留中断前数值并继续累加。"
+                           "策略改变后全部计算结果与报表将重新生成；已录入的原始数据不会被修改。"))
         layout.addWidget(tip)
 
         btns = QHBoxLayout()
@@ -308,7 +310,9 @@ class MissingPolicyDialog(QDialog):
         box.setPlainText("\n".join(lines))
         box.setFixedHeight(min(150, max(58, 24 * len(lines) + 22)))
         layout.addWidget(box)
-        layout.addWidget(_hint("请选择本次计算对缺失观测的处理方式（也可稍后在“工程设置”中修改）："))
+        layout.addWidget(_hint("请选择缺失期的呈现方式（也可稍后在“工程设置”中修改）。"
+                               "无论哪种方式，点位中断后恢复观测的首期均以恢复后的首个观测值作为新初始值，"
+                               "累计位移保留中断前数值并继续累加："))
         rb1 = QRadioButton("延续上次：用最近一次有效值延续，本次位移为 0，累计位移保持不变")
         rb2 = QRadioButton("留空：该次不参与计算，报表对应行仅保留点号、其余留空")
         self.group = QButtonGroup(self)
@@ -573,7 +577,7 @@ class ExportDialog(QDialog):
         row.addStretch(1)
         gl.addWidget(self.rb_all)
         gl.addLayout(row)
-        gl.addWidget(_hint("自定义范围时，仅输出所选期次的独立报表；每期“累计位移”仍从该点初始值起算。"))
+        gl.addWidget(_hint("自定义范围时，仅输出所选期次的独立报表；每期“累计位移”仍从该点当时的初始值起算。"))
         layout.addWidget(grp)
 
         grp2 = QGroupBox("输出文件")

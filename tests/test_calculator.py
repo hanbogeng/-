@@ -142,14 +142,85 @@ class CalculatorTests(unittest.TestCase):
         self.assertIsNone(r2.rate)
         self.assertIn("JC2第2次观测缺失（留空）", b.note_text)
 
-        # 下一有效期的上次值取缺失前最近有效值（第1次）
+        # 第3次恢复观测：留空策略同样以恢复后的首个观测值为新初始值，累计保留中断前数值
         b3 = e.h_block(3)
         r2_3 = next(r for r in b3.results if r.point == "JC2")
-        self.assertEqual(r2_3.status, "ok")
-        self.assertAlmostEqual(r2_3.prev_x, 100.0)
-        self.assertAlmostEqual(r2_3.cur_x, 100.010)
-        self.assertAlmostEqual(r2_3.inc_x, 10.0)
-        self.assertAlmostEqual(r2_3.cum_x, 10.0)
+        self.assertEqual(r2_3.status, "resumed")
+        self.assertAlmostEqual(r2_3.init_x, 100.010)
+        self.assertAlmostEqual(r2_3.init_y, 200.010)
+        self.assertEqual((r2_3.cur_x, r2_3.cur_y), (100.010, 200.010))
+        self.assertIsNone(r2_3.prev_x)
+        self.assertIsNone(r2_3.inc_x)
+        self.assertAlmostEqual(r2_3.cum_x, 0.0)  # 中断前（第1次）累计为 0
+        self.assertAlmostEqual(r2_3.cum_y, 0.0)
+        self.assertAlmostEqual(r2_3.proj, 0.0)
+        self.assertAlmostEqual(r2_3.rate, 0.0)
+        self.assertIn("JC2第3次观测恢复，初始值已更换，累计位移量延续恢复前的数值", b3.note_text)
+
+        # 第4次：按新初始值计算本次位移与增量，累计叠加中断前数值
+        b4 = e.h_block(4)
+        r2_4 = next(r for r in b4.results if r.point == "JC2")
+        self.assertEqual(r2_4.status, "ok")
+        self.assertAlmostEqual(r2_4.init_x, 100.010)
+        self.assertAlmostEqual(r2_4.prev_x, 100.010)
+        self.assertAlmostEqual(r2_4.inc_x, 2.0)
+        self.assertAlmostEqual(r2_4.inc_y, 10.0)
+        self.assertAlmostEqual(r2_4.cum_x, 2.0)
+        self.assertAlmostEqual(r2_4.cum_y, 10.0)
+        self.assertAlmostEqual(r2_4.rate, abs(2.0 * C235 + 10.0 * C145) / 9.0)
+
+        # 竖向 JC2 第3次留空、第4次恢复，同样适用
+        vb3 = e.v_block(3)
+        v2_3 = next(r for r in vb3.results if r.point == "JC2")
+        self.assertEqual(v2_3.status, "missing")
+        vb4 = e.v_block(4)
+        v2_4 = next(r for r in vb4.results if r.point == "JC2")
+        self.assertEqual(v2_4.status, "resumed")
+        self.assertAlmostEqual(v2_4.init_h, 39.980)
+        self.assertIsNone(v2_4.prev_h)
+        self.assertIsNone(v2_4.inc_h)
+        self.assertAlmostEqual(v2_4.cum_h, -10.0)  # 中断前（第2次）累计 -10.0 保留
+        self.assertAlmostEqual(v2_4.rate, 10.0 / 9.0)
+
+    def test_blank_policy_interruption_keeps_previous_cumulative(self):
+        """回归：留空策略下中断前已有非零累计时，恢复首期保留该累计并更换初始值。"""
+        dates = {1: "2025-01-01", 2: "2025-01-03", 3: "2025-01-06", 4: "2025-01-10"}
+        h = {
+            "JC1": {1: (300.000, 400.000), 2: (300.001, 400.000),
+                    3: (300.002, 400.000), 4: (300.003, 400.000)},
+            "JC2": {1: (100.000, 200.000), 2: (100.005, 200.002), 4: (100.010, 200.020)},
+        }
+        v = {
+            "JC1": {1: 60.000, 2: 59.999, 3: 59.998, 4: 59.997},
+            "JC2": {1: 50.0, 2: 49.990, 4: 49.980},
+        }
+        db = make_project(self.tmp, h, v, dates, policy="blank", name="留空中断")
+        self.addCleanup(db.close)
+        e = CalcEngine(db)
+        # 中断前第 2 次累计：X=5.0, Y=2.0；第 3 次留空
+        b3 = e.h_block(3)
+        r3 = next(r for r in b3.results if r.point == "JC2")
+        self.assertEqual(r3.status, "missing")
+        self.assertIn("JC2第3次观测缺失（留空）", b3.note_text)
+        # 第 4 次恢复：初始值改为第 4 次观测值，累计保留第 2 次的 5.0 / 2.0
+        b4 = e.h_block(4)
+        r4 = next(r for r in b4.results if r.point == "JC2")
+        self.assertEqual(r4.status, "resumed")
+        self.assertAlmostEqual(r4.init_x, 100.010)
+        self.assertAlmostEqual(r4.init_y, 200.020)
+        self.assertAlmostEqual(r4.cum_x, 5.0)
+        self.assertAlmostEqual(r4.cum_y, 2.0)
+        self.assertIsNone(r4.prev_x)
+        self.assertIsNone(r4.inc_x)
+        proj = 5.0 * C235 + 2.0 * C145
+        self.assertAlmostEqual(r4.proj, proj, places=6)
+        self.assertAlmostEqual(r4.rate, abs(proj) / 9.0, places=6)
+        vb4 = e.v_block(4)
+        v4 = next(r for r in vb4.results if r.point == "JC2")
+        self.assertEqual(v4.status, "resumed")
+        self.assertAlmostEqual(v4.init_h, 49.980)
+        self.assertAlmostEqual(v4.cum_h, -10.0)
+        self.assertAlmostEqual(v4.rate, 10.0 / 9.0)
 
     def test_new_point_starts_at_first_monitoring(self):
         for policy in ("carry", "blank"):
@@ -278,23 +349,23 @@ class CalculatorTests(unittest.TestCase):
         db.close()
 
     def test_new_point_rate_days_from_point_first_obs(self):
-        """回归（JC24 第84次）：新增点速率天数自该点首次观测日期起算，而非工程第1次。"""
-        dates = {31: "2025-01-01", 84: "2025-02-24"}  # 31 → 84 共 54 天
-        h = {"JC24": {31: (100.0000, 200.0000), 84: (100.0100, 199.9974)}}
-        db = make_project(self.tmp, h, {}, dates, policy="blank", name="新增点天数")
+        """回归（JC24 情形）：新增点速率天数自该点首次观测日期起算，而非工程第1次。"""
+        dates = {31: "2025-01-01", 32: "2025-02-24"}  # 该点首次 31 → 本次 32 共 54 天
+        h = {"JC24": {31: (100.0000, 200.0000), 32: (100.0100, 199.9974)}}
+        db = make_project(self.tmp, h, {}, dates, policy="carry", name="新增点天数")
         self.addCleanup(db.close)
         e = CalcEngine(db)
         b31 = e.h_block(31)
         r31 = next(r for r in b31.results if r.point == "JC24")
         self.assertEqual(r31.status, "new")
         self.assertEqual(r31.rate, 0.0)
-        b84 = e.h_block(84)
-        r84 = next(r for r in b84.results if r.point == "JC24")
-        self.assertEqual(r84.status, "ok")
+        b32 = e.h_block(32)
+        r32 = next(r for r in b32.results if r.point == "JC24")
+        self.assertEqual(r32.status, "ok")
         proj = 10.0 * C235 + (-2.6) * C145
-        self.assertAlmostEqual(r84.proj, proj, places=6)
-        self.assertAlmostEqual(r84.rate, abs(proj) / 54.0, places=6)
-        self.assertAlmostEqual(r84.rate, 0.0667772, places=6)
+        self.assertAlmostEqual(r32.proj, proj, places=6)
+        self.assertAlmostEqual(r32.rate, abs(proj) / 54.0, places=6)
+        self.assertAlmostEqual(r32.rate, 0.0667772, places=6)
 
     def test_missing_date_gives_none_rate(self):
         h, v, dates = base_dataset()

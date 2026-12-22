@@ -39,6 +39,23 @@ class AppTabBarTests(unittest.TestCase):
             self.assertGreaterEqual(bar.minimumTabSizeHint(i).width(),
                                    fm.horizontalAdvance(text) + 2 * 22)
 
+    def test_calc_result_tab_width_fits_text(self):
+        tabs = QTabWidget()
+        tabs.setDocumentMode(True)
+        tabs.setTabBar(AppTabBar(tabs, pad_h=28, min_w=140, min_h=40))
+        for t in ("水平位移计算结果", "竖向位移计算结果"):
+            tabs.addTab(QWidget(), t)
+        bar = tabs.tabBar()
+        f = QFont(bar.font())
+        f.setBold(True)
+        fm = QFontMetrics(f)
+        for i in range(tabs.count()):
+            hint = bar.tabSizeHint(i)
+            self.assertGreaterEqual(hint.width(),
+                                    fm.horizontalAdvance(tabs.tabText(i)) + 2 * 28)
+            self.assertGreaterEqual(hint.width(), 140)
+            self.assertGreaterEqual(hint.height(), 40)
+
     def test_main_tab_width_fits_text(self):
         tabs = QTabWidget()
         tabs.setTabBar(AppTabBar(tabs))
