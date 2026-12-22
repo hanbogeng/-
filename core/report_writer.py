@@ -96,19 +96,13 @@ def _rows_for_text(text: str, chars_per_line: int, line_pt: float = 14.0,
 
 
 def _apply_outer_border(ws, r1: int, c1: int, r2: int, c2: int, side: Side = OUTER_BLUE):
-    """为一期报表的外围加蓝色外边框，保留原有黑色内部细边框。
+    """为一期报表的外围逐格加粗外侧框线（thick 蓝色），保留内部黑色细边框。
 
-    合并单元格的边框保存在合并区域左上角（锚点）单元格上，因此外围边需写到
-    目标位置所属合并区域的锚点；否则给 MergedCell 设置的外框会在保存时丢失。
+    合并区域在 xlsx 中仍按各单元格保存样式，Excel/WPS 绘制合并单元格四周时
+    取各边缘单元格自身的边框（如合并 A:M 的右外框取自 M 列单元格、上外框取自
+    该行每一列单元格的上边框）；只改合并区域左上角锚点会导致外框部分变蓝、
+    部分仍为黑色细线。因此必须逐个更新外围所有单元格。
     """
-    ranges = list(ws.merged_cells.ranges)
-
-    def resolve(r: int, c: int):
-        for mr in ranges:
-            if mr.min_row <= r <= mr.max_row and mr.min_col <= c <= mr.max_col:
-                return ws.cell(mr.min_row, mr.min_col)
-        return ws.cell(r, c)
-
     def update(cell, **sides):
         b = cell.border if cell.border is not None else Border()
         cell.border = Border(
@@ -122,11 +116,11 @@ def _apply_outer_border(ws, r1: int, c1: int, r2: int, c2: int, side: Side = OUT
         )
 
     for c in range(c1, c2 + 1):
-        update(resolve(r1, c), top=side)
-        update(resolve(r2, c), bottom=side)
+        update(ws.cell(r1, c), top=side)
+        update(ws.cell(r2, c), bottom=side)
     for r in range(r1, r2 + 1):
-        update(resolve(r, c1), left=side)
-        update(resolve(r, c2), right=side)
+        update(ws.cell(r, c1), left=side)
+        update(ws.cell(r, c2), right=side)
 
 
 # ---------------------------------------------------------------- horizontal

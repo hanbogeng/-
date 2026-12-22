@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 import math
 import os
+import re
 import shutil
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
+import zipfile
 
 import openpyxl
 
@@ -14,6 +17,37 @@ from tests.support import base_dataset, make_project
 
 C235 = math.cos(math.radians(235.0))
 C145 = math.cos(math.radians(145.0))
+
+
+def raw_sheet_borders(path, sheet_xml):
+    """直接读取 xlsx 内保存的每个单元格边框（绕开 openpyxl 读取合并区域时的样式覆盖）。"""
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    with zipfile.ZipFile(path) as z:
+        styles = ET.fromstring(z.read("xl/styles.xml"))
+        borders = []
+        for b in styles.find(ns + "borders"):
+            sides = {}
+            for sn in ("left", "right", "top", "bottom"):
+                el = b.find(ns + sn)
+                if el is None or el.get("style") is None:
+                    sides[sn] = (None, None)
+                else:
+                    col = el.find(ns + "color")
+                    sides[sn] = (el.get("style"),
+                                 col.get("rgb") if col is not None else None)
+            borders.append(sides)
+        xfs = [int(xf.get("borderId", "0")) for xf in styles.find(ns + "cellXfs")]
+        sheet = ET.fromstring(z.read(sheet_xml))
+        out = {}
+        for row in sheet.find(ns + "sheetData"):
+            r = int(row.get("r"))
+            for c in row:
+                letters = re.match(r"[A-Z]+", c.get("r")).group(0)
+                col = 0
+                for ch in letters:
+                    col = col * 26 + ord(ch) - 64
+                out[(r, col)] = borders[xfs[int(c.get("s", "0"))]]
+        return out
 
 
 def find_blocks(ws, title, data_offset=7):
@@ -182,190 +216,103 @@ class ReportWriterTests(unittest.TestCase):
         self.assertIn("本次为初始值采集", ws_v.cell(vb[0][2] + n1, 5).value or "")
         self.assertIn("规定沉降为负，反之为正。", ws_v.cell(vb[0][2] + n1, 2).value or "")
 
-    def test_header_footer_borders_and_blue_outer_frame(self):
-        """回归：表头/页脚行与中间数据区同为黑色细边框；每期报表外围为蓝色粗外侧框线。"""
+    def test_outer_border_on_every_edge_cell_raw_xml(self):
+        """回归：外框粗蓝线须写满合并区域每行/每列的边缘单元格；内部（含表头页脚）为黑色细线。"""
         db = self._db("carry")
-        path = os.path.join(self.tmp, "边框.xlsx")
+        path = os.path.join(self.tmp, "raw_border.xlsx")
         generate_report(db, path, 1, 4)
+        blue = ("thick", "2E75B6")
+        thin = ("thin", "000000")
+
+        def norm(side):
+            style, rgb = side
+            if style is None:
+                return (None, None)
+            return (style, str(rgb).upper()[-6:])
+
         wb = openpyxl.load_workbook(path)
         ws_h, ws_v = wb["水平位移监测报表"], wb["竖向位移监测报表"]
-
-        def expect(side, style, color_suffix, msg=""):
-            self.assertIsNotNone(side, msg)
-            self.assertEqual(side.style, style, msg)
-            rgb = getattr(side.color, "rgb", None) if side.color is not None else None
-            self.assertTrue(str(rgb).upper().endswith(color_suffix), f"{msg} color={rgb}")
-
-        def blue(side, msg=""):
-            expect(side, "thick", "2E75B6", msg)
-
-        def thin(side, msg=""):
-            expect(side, "thin", "000000", msg)
-
         hb = find_blocks(ws_h, "水平位移监测数据报表")
-        self.assertEqual(len(hb), 4)
-        for r0, k, ds, pts in hb:
-            n = len(pts)
-            rs = ds + n
-            rl = rs + 2  # 说明占 2 行，接着是负责人/单位行
-            # --- 表头行：黑色细边框（内部边由合并锚点决定，外框边为蓝色）
-            # 第X次（合并 A:M）
-            a2 = ws_h.cell(r0 + 1, 1)
-            self.assertEqual(a2.value, k)
-            thin(a2.border.top, f"k={k} 第X次 top")
-            thin(a2.border.bottom, f"k={k} 第X次 bottom")
-            blue(a2.border.left, f"k={k} 第X次 left")
-            blue(a2.border.right, f"k={k} 第X次 right")
-            # 项目名称（A:G）与天气（H:M）
-            a3 = ws_h.cell(r0 + 2, 1)
-            self.assertIn("项目名称：", a3.value)
-            thin(a3.border.top, f"k={k} 项目名称 top")
-            thin(a3.border.bottom, f"k={k} 项目名称 bottom")
-            thin(a3.border.right, f"k={k} 项目名称 right")
-            blue(a3.border.left, f"k={k} 项目名称 left")
-            h3 = ws_h.cell(r0 + 2, 8)
-            self.assertIn("天气：", h3.value)
-            thin(h3.border.top, f"k={k} 天气 top")
-            thin(h3.border.bottom, f"k={k} 天气 bottom")
-            thin(h3.border.left, f"k={k} 天气 left")
-            blue(h3.border.right, f"k={k} 天气 right")
-            # 观测/计算/校核（A:G）与观测日期（H:M）
-            a4 = ws_h.cell(r0 + 3, 1)
-            self.assertIn("观测：", a4.value)
-            thin(a4.border.top, f"k={k} 观测 top")
-            thin(a4.border.bottom, f"k={k} 观测 bottom")
-            thin(a4.border.right, f"k={k} 观测 right")
-            blue(a4.border.left, f"k={k} 观测 left")
-            h4 = ws_h.cell(r0 + 3, 8)
-            self.assertIn("观测日期：", h4.value)
-            thin(h4.border.top, f"k={k} 日期 top")
-            thin(h4.border.bottom, f"k={k} 日期 bottom")
-            thin(h4.border.left, f"k={k} 日期 left")
-            blue(h4.border.right, f"k={k} 日期 right")
-            # --- 页脚行：负责人 + 单位，黑色细边框，负责人默认为空值
-            fl = ws_h.cell(rl, 1)
-            self.assertEqual(fl.value, "监测负责人：")
-            thin(fl.border.top, f"k={k} 负责人 top")
-            thin(fl.border.right, f"k={k} 负责人 right")
-            blue(fl.border.left, f"k={k} 负责人 left")
-            blue(fl.border.bottom, f"k={k} 负责人 bottom")
-            fr = ws_h.cell(rl, 7)
-            self.assertTrue(str(fr.value).startswith("监测单位：XXXX有限责任公司"))
-            thin(fr.border.top, f"k={k} 单位 top")
-            thin(fr.border.left, f"k={k} 单位 left")
-            blue(fr.border.right, f"k={k} 单位 right")
-            blue(fr.border.bottom, f"k={k} 单位 bottom")
-            # --- 中间数据区：内部黑色细边框，仅最左/最右列外侧为蓝色
-            for r in (r0 + 4, r0 + 5, r0 + 6, ds, rs):
-                left_anchor = ws_h.cell(r, 1)
-                blue(left_anchor.border.left, f"k={k} r={r} outer left")
-            # 二级表头/数据分析等合并区内部边
-            for r in range(ds, ds + n):
-                for c in range(2, 13):
-                    b = ws_h.cell(r, c).border
-                    for s in (b.top, b.bottom, b.left, b.right):
-                        thin(s, f"k={k} r={r} c={c} inner")
-                blue(ws_h.cell(r, 1).border.left, f"k={k} r={r} left")
-                blue(ws_h.cell(r, 13).border.right, f"k={k} r={r} right")
-            # 标题行上边与页脚行下边为蓝色外框
-            blue(ws_h.cell(r0, 1).border.top, f"k={k} title top")
-            blue(ws_h.cell(r0, 1).border.left, f"k={k} title left")
-            blue(ws_h.cell(r0, 1).border.right, f"k={k} title right")
-            for r in range(r0, rl + 1):
-                # 每行最左单元格（合并行取锚点）的左边框为蓝色
-                anchor = None
-                for mr in ws_h.merged_cells.ranges:
-                    if mr.min_row <= r <= mr.max_row and mr.min_col == 1:
-                        anchor = ws_h.cell(mr.min_row, mr.min_col)
-                        break
-                if anchor is None:
-                    anchor = ws_h.cell(r, 1)
-                blue(anchor.border.left, f"k={k} r={r} outer left edge")
-                # 每行最右单元格（合并行取包含 M 列的合并锚点）的右边框为蓝色
-                anchor = None
-                for mr in ws_h.merged_cells.ranges:
-                    if mr.min_row <= r <= mr.max_row and mr.max_col == 13:
-                        anchor = ws_h.cell(mr.min_row, mr.min_col)
-                        break
-                if anchor is None:
-                    anchor = ws_h.cell(r, 13)
-                blue(anchor.border.right, f"k={k} r={r} outer right edge")
-
-        # --- 竖向报表同样处理
         vb = find_blocks(ws_v, "竖向位移监测数据报表", 5)
-        self.assertEqual(len(vb), 4)
-        for r0, k, ds, pts in vb:
-            n = len(pts)
-            rs = ds + n
-            rl = rs + 2
-            a2 = ws_v.cell(r0 + 1, 1)
-            thin(a2.border.top, f"v k={k} 第X次 top")
-            thin(a2.border.bottom, f"v k={k} 第X次 bottom")
-            blue(a2.border.left, f"v k={k} 第X次 left")
-            blue(a2.border.right, f"v k={k} 第X次 right")
-            a3 = ws_v.cell(r0 + 2, 1)
-            self.assertIn("项目名称：", a3.value)
-            thin(a3.border.top, f"v k={k} 项目 top")
-            thin(a3.border.bottom, f"v k={k} 项目 bottom")
-            thin(a3.border.right, f"v k={k} 项目 right")
-            blue(a3.border.left, f"v k={k} 项目 left")
-            f3 = ws_v.cell(r0 + 2, 6)
-            self.assertIn("天气：", f3.value)
-            thin(f3.border.top, f"v k={k} 天气 top")
-            thin(f3.border.bottom, f"v k={k} 天气 bottom")
-            thin(f3.border.left, f"v k={k} 天气 left")
-            blue(f3.border.right, f"v k={k} 天气 right")
-            a4 = ws_v.cell(r0 + 3, 1)
-            self.assertIn("观测：", a4.value)
-            thin(a4.border.top, f"v k={k} 观测 top")
-            thin(a4.border.bottom, f"v k={k} 观测 bottom")
-            thin(a4.border.right, f"v k={k} 观测 right")
-            blue(a4.border.left, f"v k={k} 观测 left")
-            f4 = ws_v.cell(r0 + 3, 6)
-            self.assertIn("观测日期：", f4.value)
-            thin(f4.border.top, f"v k={k} 日期 top")
-            thin(f4.border.bottom, f"v k={k} 日期 bottom")
-            thin(f4.border.left, f"v k={k} 日期 left")
-            blue(f4.border.right, f"v k={k} 日期 right")
-            fl = ws_v.cell(rl, 1)
-            self.assertEqual(fl.value, "监测负责人：")
-            thin(fl.border.top, f"v k={k} 负责人 top")
-            thin(fl.border.right, f"v k={k} 负责人 right")
-            blue(fl.border.left, f"v k={k} 负责人 left")
-            blue(fl.border.bottom, f"v k={k} 负责人 bottom")
-            fr = ws_v.cell(rl, 4)
-            self.assertTrue(str(fr.value).startswith("监测单位："))
-            thin(fr.border.top, f"v k={k} 单位 top")
-            thin(fr.border.left, f"v k={k} 单位 left")
-            blue(fr.border.right, f"v k={k} 单位 right")
-            blue(fr.border.bottom, f"v k={k} 单位 bottom")
-            for r in range(ds, ds + n):
-                for c in range(2, 7):
-                    b = ws_v.cell(r, c).border
-                    for s in (b.top, b.bottom, b.left, b.right):
-                        thin(s, f"v k={k} r={r} c={c} inner")
-                blue(ws_v.cell(r, 1).border.left, f"v k={k} r={r} left")
-                blue(ws_v.cell(r, 7).border.right, f"v k={k} r={r} right")
-            blue(ws_v.cell(r0, 1).border.top, f"v k={k} title top")
-            blue(ws_v.cell(r0, 1).border.left, f"v k={k} title left")
-            blue(ws_v.cell(r0, 1).border.right, f"v k={k} title right")
+        self.assertEqual((len(hb), len(vb)), (4, 4))
+        raw_h = raw_sheet_borders(path, "xl/worksheets/sheet1.xml")
+        raw_v = raw_sheet_borders(path, "xl/worksheets/sheet2.xml")
+
+        for (r0, k, ds, pts) in hb:
+            rl = ds + len(pts) + 2
+            self.assertEqual(ws_h.cell(r0 + 1, 1).value, k)
+            self.assertIn("项目名称：", ws_h.cell(r0 + 2, 1).value)
+            self.assertIn("天气：", ws_h.cell(r0 + 2, 8).value)
+            self.assertIn("观测：", ws_h.cell(r0 + 3, 1).value)
+            self.assertIn("观测日期：", ws_h.cell(r0 + 3, 8).value)
+            self.assertEqual(ws_h.cell(rl, 1).value, "监测负责人：")
+            self.assertTrue(str(ws_h.cell(rl, 7).value).startswith("监测单位：XXXX有限责任公司"))
+            for c in range(1, 14):
+                self.assertEqual(norm(raw_h[(r0, c)]["top"]), blue, f"H k={k} top c={c}")
+                self.assertEqual(norm(raw_h[(rl, c)]["bottom"]), blue, f"H k={k} bottom c={c}")
             for r in range(r0, rl + 1):
-                anchor = None
-                for mr in ws_v.merged_cells.ranges:
-                    if mr.min_row <= r <= mr.max_row and mr.min_col == 1:
-                        anchor = ws_v.cell(mr.min_row, mr.min_col)
-                        break
-                if anchor is None:
-                    anchor = ws_v.cell(r, 1)
-                blue(anchor.border.left, f"v k={k} r={r} outer left edge")
-                anchor = None
-                for mr in ws_v.merged_cells.ranges:
-                    if mr.min_row <= r <= mr.max_row and mr.max_col == 7:
-                        anchor = ws_v.cell(mr.min_row, mr.min_col)
-                        break
-                if anchor is None:
-                    anchor = ws_v.cell(r, 7)
-                blue(anchor.border.right, f"v k={k} r={r} outer right edge")
+                self.assertEqual(norm(raw_h[(r, 1)]["left"]), blue, f"H k={k} left r={r}")
+                self.assertEqual(norm(raw_h[(r, 13)]["right"]), blue, f"H k={k} right r={r}")
+                if r > r0:
+                    self.assertEqual(norm(raw_h[(r, 1)]["top"]), thin, f"H k={k} c1 top r={r}")
+                    self.assertEqual(norm(raw_h[(r, 13)]["top"]), thin, f"H k={k} M top r={r}")
+                    self.assertEqual(norm(raw_h[(r, 1)]["right"]), thin, f"H k={k} c1 right r={r}")
+                    self.assertEqual(norm(raw_h[(r, 13)]["left"]), thin, f"H k={k} M left r={r}")
+                if r0 < r < rl:
+                    self.assertEqual(norm(raw_h[(r, 1)]["bottom"]), thin, f"H k={k} c1 bot r={r}")
+                    self.assertEqual(norm(raw_h[(r, 13)]["bottom"]), thin, f"H k={k} M bot r={r}")
+            # 中间所有单元格（含表头/数据/说明/合并区域内部）均为黑色细线
+            for r in range(r0 + 1, rl):
+                for c in range(2, 13):
+                    b = raw_h[(r, c)]
+                    for sn in ("left", "right", "top", "bottom"):
+                        self.assertEqual(norm(b[sn]), thin, f"H k={k} r={r} c={c} {sn}")
+            # 页脚内部：除下边/右边外框外为黑色细线
+            for c in range(2, 13):
+                b = raw_h[(rl, c)]
+                for sn in ("left", "right", "top"):
+                    self.assertEqual(norm(b[sn]), thin, f"H footer k={k} c={c} {sn}")
+                self.assertEqual(norm(b["bottom"]), blue, f"H footer k={k} c={c} bottom")
+            self.assertEqual(norm(raw_h[(rl, 1)]["right"]), thin)
+            self.assertEqual(norm(raw_h[(rl, 13)]["left"]), thin)
+
+        for (r0, k, ds, pts) in vb:
+            rl = ds + len(pts) + 2
+            self.assertEqual(ws_v.cell(r0 + 1, 1).value, k)
+            self.assertIn("项目名称：", ws_v.cell(r0 + 2, 1).value)
+            self.assertIn("天气：", ws_v.cell(r0 + 2, 6).value)
+            self.assertIn("观测：", ws_v.cell(r0 + 3, 1).value)
+            self.assertIn("观测日期：", ws_v.cell(r0 + 3, 6).value)
+            self.assertEqual(ws_v.cell(rl, 1).value, "监测负责人：")
+            self.assertTrue(str(ws_v.cell(rl, 4).value).startswith("监测单位："))
+            for c in range(1, 8):
+                self.assertEqual(norm(raw_v[(r0, c)]["top"]), blue, f"V k={k} top c={c}")
+                self.assertEqual(norm(raw_v[(rl, c)]["bottom"]), blue, f"V k={k} bottom c={c}")
+            for r in range(r0, rl + 1):
+                self.assertEqual(norm(raw_v[(r, 1)]["left"]), blue, f"V k={k} left r={r}")
+                self.assertEqual(norm(raw_v[(r, 7)]["right"]), blue, f"V k={k} right r={r}")
+                if r > r0:
+                    self.assertEqual(norm(raw_v[(r, 1)]["top"]), thin, f"V k={k} c1 top r={r}")
+                    self.assertEqual(norm(raw_v[(r, 7)]["top"]), thin, f"V k={k} G top r={r}")
+                    self.assertEqual(norm(raw_v[(r, 1)]["right"]), thin, f"V k={k} c1 right r={r}")
+                    self.assertEqual(norm(raw_v[(r, 7)]["left"]), thin, f"V k={k} G left r={r}")
+                if r0 < r < rl:
+                    self.assertEqual(norm(raw_v[(r, 1)]["bottom"]), thin, f"V k={k} c1 bot r={r}")
+                    self.assertEqual(norm(raw_v[(r, 7)]["bottom"]), thin, f"V k={k} G bot r={r}")
+            for r in range(r0 + 1, rl):
+                for c in range(2, 7):
+                    b = raw_v[(r, c)]
+                    for sn in ("left", "right", "top", "bottom"):
+                        self.assertEqual(norm(b[sn]), thin, f"V k={k} r={r} c={c} {sn}")
+            for c in range(2, 7):
+                b = raw_v[(rl, c)]
+                for sn in ("left", "right", "top"):
+                    self.assertEqual(norm(b[sn]), thin, f"V footer k={k} c={c} {sn}")
+                self.assertEqual(norm(b["bottom"]), blue, f"V footer k={k} c={c} bottom")
+            self.assertEqual(norm(raw_v[(rl, 1)]["right"]), thin)
+            self.assertEqual(norm(raw_v[(rl, 7)]["left"]), thin)
+        wb.close()
+
         # 设置监测负责人后写入该值
         db.set_meta({"leader": "张三"})
         path2 = os.path.join(self.tmp, "负责人.xlsx")
