@@ -44,6 +44,9 @@ FMT_DISP = "0.0_ "
 FMT_RATE = "0.00_ "
 FMT_DATE = '"观测日期："yyyy"年"m"月"d"日"'
 
+# 每期报表外边框：蓝色、中等粗细（比内部黑色细边框粗一点），便于在长报表中区分各期
+OUTER_BLUE = Side(style="medium", color="2E75B6")
+
 _UNSET = object()
 
 
@@ -92,6 +95,40 @@ def _rows_for_text(text: str, chars_per_line: int, line_pt: float = 14.0,
     return max(min_total, lines * line_pt + pad)
 
 
+def _apply_outer_border(ws, r1: int, c1: int, r2: int, c2: int, side: Side = OUTER_BLUE):
+    """为一期报表的外围加蓝色外边框，保留原有黑色内部细边框。
+
+    合并单元格的边框保存在合并区域左上角（锚点）单元格上，因此外围边需写到
+    目标位置所属合并区域的锚点；否则给 MergedCell 设置的外框会在保存时丢失。
+    """
+    ranges = list(ws.merged_cells.ranges)
+
+    def resolve(r: int, c: int):
+        for mr in ranges:
+            if mr.min_row <= r <= mr.max_row and mr.min_col <= c <= mr.max_col:
+                return ws.cell(mr.min_row, mr.min_col)
+        return ws.cell(r, c)
+
+    def update(cell, **sides):
+        b = cell.border if cell.border is not None else Border()
+        cell.border = Border(
+            left=sides.get("left", b.left),
+            right=sides.get("right", b.right),
+            top=sides.get("top", b.top),
+            bottom=sides.get("bottom", b.bottom),
+            diagonal=b.diagonal,
+            diagonalUp=b.diagonalUp,
+            diagonalDown=b.diagonalDown,
+        )
+
+    for c in range(c1, c2 + 1):
+        update(resolve(r1, c), top=side)
+        update(resolve(r2, c), bottom=side)
+    for r in range(r1, r2 + 1):
+        update(resolve(r, c1), left=side)
+        update(resolve(r, c2), right=side)
+
+
 # ---------------------------------------------------------------- horizontal
 H_HEADERS = ["点号", "坐标X", "坐标Y", "坐标X", "坐标Y", "坐标X", "坐标Y",
              "坐标X1", "坐标Y1", "坐标X2", "坐标Y2", "位移量（mm）", "平均变化速率（mm/d）"]
@@ -107,21 +144,21 @@ def _write_horizontal_block(ws, r0: int, block: Block, meta: Dict[str, str]) -> 
     ws.row_dimensions[r0].height = 24.95
     # 2) 第 k 次
     _fill_range(ws, r0 + 1, 1, r0 + 1, 13, k, font=FONT11, align=ALIGN_C,
-                border=NO_BORDER, numfmt='"第"General"次"')
+                border=BORDER, numfmt='"第"General"次"')
     ws.row_dimensions[r0 + 1].height = 15.0
     # 3) 项目名称 / 天气
     _fill_range(ws, r0 + 2, 1, r0 + 2, 7, f"项目名称：{meta.get('name', '')}",
-                align=ALIGN_L, border=NO_BORDER)
+                align=ALIGN_L, border=BORDER)
     _fill_range(ws, r0 + 2, 8, r0 + 2, 13, f"天气：{meta.get('weather', '')}",
-                align=ALIGN_R, border=NO_BORDER)
+                align=ALIGN_R, border=BORDER)
     ws.row_dimensions[r0 + 2].height = 15.0
     # 4) 观测 / 计算 / 校核 + 观测日期
     obs_line = (f"观测：{meta.get('observer', '')}        "
                 f"计算：{meta.get('calculator', '')}        "
                 f"校核：{meta.get('checker', '')}")
-    _fill_range(ws, r0 + 3, 1, r0 + 3, 7, obs_line, align=ALIGN_L, border=NO_BORDER)
+    _fill_range(ws, r0 + 3, 1, r0 + 3, 7, obs_line, align=ALIGN_L, border=BORDER)
     date_str = _date_text(block.date)
-    _fill_range(ws, r0 + 3, 8, r0 + 3, 13, date_str, align=ALIGN_R, border=NO_BORDER)
+    _fill_range(ws, r0 + 3, 8, r0 + 3, 13, date_str, align=ALIGN_R, border=BORDER)
     ws.row_dimensions[r0 + 3].height = 15.0
     # 5) 分组标题
     _set_cell(ws, r0 + 4, 1, None)
@@ -150,6 +187,7 @@ def _write_horizontal_block(ws, r0: int, block: Block, meta: Dict[str, str]) -> 
             fmt = FMT_COORD if c <= 7 else (FMT_RATE if c == 13 else FMT_DISP)
             _set_cell(ws, r, c, None, numfmt=fmt)
         ws.cell(r, 1).value = res.point
+        ws.row_dimensions[r].height = 15.0
         if res.status == "missing":
             continue
         ws.cell(r, 2).value = res.init_x
@@ -167,7 +205,6 @@ def _write_horizontal_block(ws, r0: int, block: Block, meta: Dict[str, str]) -> 
         ws.cell(r, 11).value = res.cum_y
         ws.cell(r, 12).value = res.proj
         ws.cell(r, 13).value = res.rate
-        ws.row_dimensions[r].height = 15.0
     # 9) 说明 + 数据分析（跨两行）
     n = len(block.results)
     rs = data_start + n
@@ -183,10 +220,11 @@ def _write_horizontal_block(ws, r0: int, block: Block, meta: Dict[str, str]) -> 
     # 10) 负责人 / 单位
     rl = rs + 2
     _fill_range(ws, rl, 1, rl, 6, f"监测负责人：{meta.get('leader', '')}",
-                align=ALIGN_L, border=NO_BORDER)
+                align=ALIGN_L, border=BORDER)
     _fill_range(ws, rl, 7, rl, 13, f"监测单位：{meta.get('unit', '')}",
-                align=ALIGN_R, border=NO_BORDER)
+                align=ALIGN_R, border=BORDER)
     ws.row_dimensions[rl].height = 30.0
+    _apply_outer_border(ws, r0, 1, rl, 13)
     return rl + 1
 
 
@@ -203,19 +241,19 @@ def _write_vertical_block(ws, r0: int, block: Block, meta: Dict[str, str]) -> in
                 border=NO_BORDER)
     ws.row_dimensions[r0].height = 39.95
     _fill_range(ws, r0 + 1, 1, r0 + 1, 7, k, font=FONT10, align=ALIGN_C,
-                border=NO_BORDER, numfmt='"第"General"次"')
+                border=BORDER, numfmt='"第"General"次"')
     ws.row_dimensions[r0 + 1].height = 24.95
     _fill_range(ws, r0 + 2, 1, r0 + 2, 5, f"项目名称：{meta.get('name', '')}",
-                align=ALIGN_L, border=NO_BORDER)
+                align=ALIGN_L, border=BORDER)
     _fill_range(ws, r0 + 2, 6, r0 + 2, 7, f"天气：{meta.get('weather', '')}",
-                align=ALIGN_R, border=NO_BORDER)
+                align=ALIGN_R, border=BORDER)
     ws.row_dimensions[r0 + 2].height = 24.95
     obs_line = (f"观测：{meta.get('observer', '')}        "
                 f"记录：{meta.get('recorder', '')}        "
                 f"校核：{meta.get('checker', '')}")
-    _fill_range(ws, r0 + 3, 1, r0 + 3, 5, obs_line, align=ALIGN_L, border=NO_BORDER)
+    _fill_range(ws, r0 + 3, 1, r0 + 3, 5, obs_line, align=ALIGN_L, border=BORDER)
     _fill_range(ws, r0 + 3, 6, r0 + 3, 7, _date_text(block.date),
-                align=ALIGN_R, border=NO_BORDER)
+                align=ALIGN_R, border=BORDER)
     ws.row_dimensions[r0 + 3].height = 24.95
     for ci, text in enumerate(V_HEADERS, start=1):
         _set_cell(ws, r0 + 4, ci, text,
@@ -251,10 +289,11 @@ def _write_vertical_block(ws, r0: int, block: Block, meta: Dict[str, str]) -> in
     ws.row_dimensions[rs + 1].height = hh
     rl = rs + 2
     _fill_range(ws, rl, 1, rl, 3, f"监测负责人：{meta.get('leader', '')}",
-                align=ALIGN_L, border=NO_BORDER)
+                align=ALIGN_L, border=BORDER)
     _fill_range(ws, rl, 4, rl, 7, f"监测单位：{meta.get('unit', '')}",
-                align=ALIGN_R, border=NO_BORDER)
+                align=ALIGN_R, border=BORDER)
     ws.row_dimensions[rl].height = 35.1
+    _apply_outer_border(ws, r0, 1, rl, 7)
     return rl + 1
 
 

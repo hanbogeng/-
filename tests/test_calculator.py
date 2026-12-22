@@ -63,8 +63,8 @@ class CalculatorTests(unittest.TestCase):
         self.assertAlmostEqual(r1.cum_x, 2.0)
         self.assertAlmostEqual(r1.cum_y, 1.0)
         self.assertAlmostEqual(r1.proj, 2.0 * C235 + 1.0 * C145)
-        # 第2次日期 2025-01-03 与第1次 2025-01-01 相差 2 天
-        self.assertAlmostEqual(r1.rate, excel_round(abs(r1.proj), 1) / 2.0)  # 位移修约至 0.1mm 后再除以天数
+        # 第2次日期 2025-01-03 与第1次 2025-01-01 相差 2 天；速率用未修约位移 ÷ 天数
+        self.assertAlmostEqual(r1.rate, abs(r1.proj) / 2.0)
 
         # 第3次：天数 5；JC1 本次/上次/累计
         b3 = e.h_block(3)
@@ -73,7 +73,7 @@ class CalculatorTests(unittest.TestCase):
         self.assertAlmostEqual(r3.cum_x, 4.0)
         self.assertAlmostEqual(r3.cum_y, 2.0)
         self.assertAlmostEqual(r3.proj, 4.0 * C235 + 2.0 * C145)
-        self.assertAlmostEqual(r3.rate, excel_round(abs(r3.proj), 1) / 5.0)
+        self.assertAlmostEqual(r3.rate, abs(r3.proj) / 5.0)
         self.assertAlmostEqual(r3.prev_x, 100.002)
         self.assertAlmostEqual(r3.init_x, 100.0)
 
@@ -88,15 +88,49 @@ class CalculatorTests(unittest.TestCase):
         self.assertIn("JC2第2次观测缺失（延续上次）", b.note_text)
         self.assertEqual(e.missing_cells("H"), [("JC2", 2)])
 
-        # 第3次 JC2 正常：上次值取延续后的值（即初始值）
+        # 第3次 JC2 恢复观测：以恢复首期观测值作为新初始值，累计位移延续缺失前数值（0）
         b3 = e.h_block(3)
         r2_3 = next(r for r in b3.results if r.point == "JC2")
-        self.assertEqual(r2_3.status, "ok")
-        self.assertAlmostEqual(r2_3.prev_x, 100.0)
+        self.assertEqual(r2_3.status, "resumed")
+        self.assertAlmostEqual(r2_3.init_x, 100.010)
+        self.assertAlmostEqual(r2_3.init_y, 200.010)
         self.assertAlmostEqual(r2_3.cur_x, 100.010)
-        self.assertAlmostEqual(r2_3.inc_x, 10.0)
-        self.assertAlmostEqual(r2_3.cum_x, 10.0)
-        self.assertAlmostEqual(r2_3.cum_y, 10.0)
+        self.assertIsNone(r2_3.prev_x)
+        self.assertIsNone(r2_3.inc_x)
+        self.assertAlmostEqual(r2_3.cum_x, 0.0)
+        self.assertAlmostEqual(r2_3.cum_y, 0.0)
+        self.assertAlmostEqual(r2_3.rate, 0.0)
+        self.assertIn("JC2第3次观测恢复，初始值已更换，累计位移量延续恢复前的数值", b3.note_text)
+
+        # 第4次：以第3次为新初始值，本次位移/累计位移按新基线计算并叠加此前累计量
+        b4 = e.h_block(4)
+        r2_4 = next(r for r in b4.results if r.point == "JC2")
+        self.assertEqual(r2_4.status, "ok")
+        self.assertAlmostEqual(r2_4.init_x, 100.010)
+        self.assertAlmostEqual(r2_4.prev_x, 100.010)
+        self.assertAlmostEqual(r2_4.inc_x, 2.0)
+        self.assertAlmostEqual(r2_4.inc_y, 10.0)
+        self.assertAlmostEqual(r2_4.cum_x, 2.0)
+        self.assertAlmostEqual(r2_4.cum_y, 10.0)
+        self.assertAlmostEqual(r2_4.rate, abs(2.0 * C235 + 10.0 * C145) / 9.0)
+
+        # 竖向 JC2 第4次恢复观测同样适用续测规则（第3次竖向缺失）
+        vb2 = e.v_block(2)
+        v2_2 = next(r for r in vb2.results if r.point == "JC2")
+        self.assertEqual(v2_2.status, "ok")
+        vb3 = e.v_block(3)
+        v2_3 = next(r for r in vb3.results if r.point == "JC2")
+        self.assertEqual(v2_3.status, "carried")
+        self.assertAlmostEqual(v2_3.cum_h, -10.0)
+        vb4 = e.v_block(4)
+        v2_4 = next(r for r in vb4.results if r.point == "JC2")
+        self.assertEqual(v2_4.status, "resumed")
+        self.assertAlmostEqual(v2_4.init_h, 39.980)
+        self.assertIsNone(v2_4.prev_h)
+        self.assertIsNone(v2_4.inc_h)
+        self.assertAlmostEqual(v2_4.cum_h, -10.0)
+        self.assertAlmostEqual(v2_4.rate, 10.0 / 9.0)
+        self.assertIn("JC2第4次观测恢复，初始值已更换，累计位移量延续恢复前的数值", vb4.note_text)
 
     def test_blank_policy_missing(self):
         _, e = self._engine("blank")
@@ -140,14 +174,17 @@ class CalculatorTests(unittest.TestCase):
             self.assertAlmostEqual(r4.cum_x, 3.0)
             self.assertAlmostEqual(r4.cum_y, 1.0)
             self.assertAlmostEqual(r4.proj, 3.0 * C235 + 1.0 * C145)
-            self.assertAlmostEqual(r4.rate, excel_round(abs(r4.proj), 1) / 9.0)  # 01-01 到 01-10 共 9 天
+            # 速率天数以该点首次观测日期起算：2025-01-06 → 2025-01-10 共 4 天
+            self.assertAlmostEqual(r4.rate, abs(r4.proj) / 4.0)
 
     def test_statistics_and_analysis_text(self):
         _, e = self._engine()
         b = e.h_block(4)
-        vals = [(r.point, r.proj) for r in b.results if r.status in ("ok", "carried") and r.proj is not None]
+        vals = [(r.point, r.proj) for r in b.results
+                if r.status in ("ok", "carried", "resumed") and r.proj is not None]
         best_pt, best_v = max(vals, key=lambda kv: abs(kv[1]))
-        rates = [(r.point, r.rate) for r in b.results if r.status in ("ok", "carried") and r.rate is not None]
+        rates = [(r.point, r.rate) for r in b.results
+                 if r.status in ("ok", "carried", "resumed") and r.rate is not None]
         best_r_pt, best_r = max(rates, key=lambda kv: abs(kv[1]))
         # max() 在并列时返回先出现者，与点序一致
         self.assertEqual(b.max_disp_point, best_pt)
@@ -203,8 +240,8 @@ class CalculatorTests(unittest.TestCase):
         self.assertEqual(r3.status, "new")
         self.assertEqual(r3.init_h, 30.0)
 
-    def test_rate_uses_displayed_displacement(self):
-        """回归：日均速率按报表显示的位移量（0.1mm 修约值）÷ 天数，避免比显示值小 0.01。"""
+    def test_rate_uses_unrounded_displacement(self):
+        """回归：平均变化速率 = |未修约位移| ÷ 天数（与 Excel =ABS(L/$N$) 一致）。"""
         tmp = tempfile.mkdtemp(prefix="jcrate_")
         self.addCleanup(shutil.rmtree, tmp, True)
         db = ProjectDB.create(os.path.join(tmp, "rate.db"), "速率")
@@ -221,24 +258,43 @@ class CalculatorTests(unittest.TestCase):
         b = e.h_block(2)
         r1 = next(r for r in b.results if r.point == "JC1")
         r2 = next(r for r in b.results if r.point == "JC2")
-        # 主滑方向位移 0.39326 / 1.79406（显示为 0.4 / 1.8），速率应同为 0.40 / 1.80
+        # 主滑方向位移显示为 0.4 / 1.8（未修约 0.39326 / 1.79406），速率按未修约值 ÷ 1 天
         self.assertAlmostEqual(r1.proj, 0.393261, places=5)
-        self.assertAlmostEqual(r1.rate, 0.4)
-        self.assertAlmostEqual(r2.rate, 1.8)
-        self.assertEqual(b.max_rate, 1.8)
+        self.assertAlmostEqual(r1.rate, abs(r1.proj) / 1.0, places=6)
+        self.assertAlmostEqual(r2.rate, abs(r2.proj) / 1.0, places=6)
+        self.assertAlmostEqual(b.max_rate, 1.79)   # ROUND(1.79406, 2)
         self.assertEqual(b.max_rate_point, "JC2")
-        self.assertIn("平均变化速率最大为1.8mm/d", b.analysis_text)
+        self.assertIn("平均变化速率最大为1.79mm/d", b.analysis_text)
         vb = e.v_block(2)
         v1 = next(r for r in vb.results if r.point == "JC1")
         v2 = next(r for r in vb.results if r.point == "JC2")
         self.assertAlmostEqual(v1.rate, 0.2)   # |−0.2| / 1 天
         self.assertAlmostEqual(v2.rate, 0.1)   # |−0.1| / 1 天
-        # 多天：仍按 0.1mm 修约后的位移 ÷ 天数
-        db.set_round_date(2, "2026-12-24")    # 2 天
+        # 多天：本次日期与首次观测日期相差 2 天
+        db.set_round_date(2, "2026-12-24")
         e2 = CalcEngine(db)
-        self.assertAlmostEqual(e2.h_block(2).results[0].rate, 0.4 / 2.0)
-        self.assertAlmostEqual(e2.h_block(2).results[1].rate, 1.8 / 2.0)
+        self.assertAlmostEqual(e2.h_block(2).results[0].rate, abs(r1.proj) / 2.0)
+        self.assertAlmostEqual(e2.h_block(2).results[1].rate, abs(r2.proj) / 2.0)
         db.close()
+
+    def test_new_point_rate_days_from_point_first_obs(self):
+        """回归（JC24 第84次）：新增点速率天数自该点首次观测日期起算，而非工程第1次。"""
+        dates = {31: "2025-01-01", 84: "2025-02-24"}  # 31 → 84 共 54 天
+        h = {"JC24": {31: (100.0000, 200.0000), 84: (100.0100, 199.9974)}}
+        db = make_project(self.tmp, h, {}, dates, policy="blank", name="新增点天数")
+        self.addCleanup(db.close)
+        e = CalcEngine(db)
+        b31 = e.h_block(31)
+        r31 = next(r for r in b31.results if r.point == "JC24")
+        self.assertEqual(r31.status, "new")
+        self.assertEqual(r31.rate, 0.0)
+        b84 = e.h_block(84)
+        r84 = next(r for r in b84.results if r.point == "JC24")
+        self.assertEqual(r84.status, "ok")
+        proj = 10.0 * C235 + (-2.6) * C145
+        self.assertAlmostEqual(r84.proj, proj, places=6)
+        self.assertAlmostEqual(r84.rate, abs(proj) / 54.0, places=6)
+        self.assertAlmostEqual(r84.rate, 0.0667772, places=6)
 
     def test_missing_date_gives_none_rate(self):
         h, v, dates = base_dataset()
@@ -304,7 +360,8 @@ class CalculatorTests(unittest.TestCase):
         r1 = next(x for x in b5.results if x.point == "JC1")
         self.assertAlmostEqual(r1.inc_x, 2.0)
         self.assertAlmostEqual(r1.cum_x, 8.0)
-        self.assertAlmostEqual(r1.rate, excel_round(abs(8.0 * C235 + 4.0 * C145), 1) / 11.0)
+        # 第5次日期 2025-01-12 与第1次 2025-01-01 相差 11 天；速率用未修约位移
+        self.assertAlmostEqual(r1.rate, abs(8.0 * C235 + 4.0 * C145) / 11.0)
         r4 = next(x for x in b5.results if x.point == "JC4")
         self.assertEqual(r4.status, "new")
         r2 = next(x for x in b5.results if x.point == "JC2")
@@ -328,6 +385,52 @@ class CalculatorTests(unittest.TestCase):
         e4 = CalcEngine(db)
         self.assertNotIn(2, e4.h_rounds)
         self.assertIsNone(e4.h_block(2))
+
+
+class LeaderMigrationTests(unittest.TestCase):
+    """v1 工程默认把监测负责人写成“黄涛”，打开时迁移清空；自定义负责人保留。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="jcmig_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_new_project_leader_empty(self):
+        db = ProjectDB.create(os.path.join(self.tmp, "new.db"), "新工程")
+        self.assertEqual(db.get_meta()["leader"], "")
+        self.assertEqual(db.get_meta()["schema_version"], "2")
+        db.close()
+
+    def test_migrate_clears_old_default_leader(self):
+        path = os.path.join(self.tmp, "old.db")
+        db = ProjectDB.create(path, "旧工程")
+        db.set_meta({"leader": "黄涛", "schema_version": "1"})
+        db.close()
+        db = ProjectDB.open(path)
+        try:
+            self.assertEqual(db.get_meta()["leader"], "")
+            self.assertEqual(db.get_meta()["schema_version"], "2")
+        finally:
+            db.close()
+        # 再次打开保持为空
+        db = ProjectDB.open(path)
+        try:
+            self.assertEqual(db.get_meta()["leader"], "")
+        finally:
+            db.close()
+
+    def test_migrate_keeps_custom_leader(self):
+        path = os.path.join(self.tmp, "custom.db")
+        db = ProjectDB.create(path, "自定义工程")
+        db.set_meta({"leader": "李四", "schema_version": "1"})
+        db.close()
+        db = ProjectDB.open(path)
+        try:
+            self.assertEqual(db.get_meta()["leader"], "李四")
+            self.assertEqual(db.get_meta()["schema_version"], "2")
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":

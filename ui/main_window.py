@@ -7,8 +7,8 @@ import os
 import traceback
 from typing import List, Optional
 
-from PyQt5.QtCore import QSettings, QSize, Qt, QUrl
-from PyQt5.QtGui import QDesktopServices, QFont, QFontMetrics
+from PyQt5.QtCore import QSettings, Qt, QUrl
+from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
     QApplication,
     QDialog,
@@ -23,7 +23,6 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QProgressDialog,
     QPushButton,
-    QTabBar,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
@@ -47,29 +46,7 @@ from ui.dialogs import (
     SettingsDialog,
 )
 from ui.pages import CalcPage, DataPage, ExportPage, OverviewPage
-
-
-class _TabBar(QTabBar):
-    """按粗体文字实际宽度计算标签尺寸，避免高 DPI 缩放下文字左右被裁切。"""
-
-    _PAD_H = 28          # 文字左右留白
-    _MIN_W = 108
-    _MIN_H = 44
-
-    def _metrics(self) -> QFontMetrics:
-        f = QFont(self.font())
-        f.setBold(True)  # 选中标签为粗体，按较宽的粗体计算
-        return QFontMetrics(f)
-
-    def tabSizeHint(self, index: int) -> QSize:
-        text = self.tabText(index)
-        fm = self._metrics()
-        w = max(self._MIN_W, fm.horizontalAdvance(text) + 2 * self._PAD_H)
-        h = max(self._MIN_H, fm.height() + 20)
-        return QSize(w, h)
-
-    def minimumTabSizeHint(self, index: int) -> QSize:
-        return self.tabSizeHint(index)
+from ui.widgets import AppTabBar
 
 
 class ProjectHubDialog(QDialog):
@@ -309,7 +286,7 @@ class MainWindow(QMainWindow):
         bl.setSpacing(0)
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
-        self.tabs.setTabBar(_TabBar(self.tabs))
+        self.tabs.setTabBar(AppTabBar(self.tabs))
         self.tabs.tabBar().setElideMode(Qt.ElideNone)
         self.tabs.tabBar().setExpanding(False)
         self.overview_page = OverviewPage(self)

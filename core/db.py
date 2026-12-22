@@ -20,10 +20,10 @@ DEFAULT_META: Dict[str, str] = {
     "calculator": "XXX",
     "checker": "XXX",
     "recorder": "XXX",
-    "leader": "黄涛",
+    "leader": "",
     "unit": "XXXX有限责任公司",
     "missing_policy": "carry",
-    "schema_version": "1",
+    "schema_version": "2",
 }
 
 _SCHEMA = """
@@ -150,6 +150,7 @@ class ProjectDB:
             db._init_schema()
             if not db.is_initialized():
                 raise ProjectError("所选文件不是有效的监测工程数据库（缺少工程信息）")
+            db._migrate()
         except ProjectError:
             db.close()
             raise
@@ -157,6 +158,19 @@ class ProjectDB:
             db.close()
             raise ProjectError(f"无法打开工程数据库：{exc}") from exc
         return db
+
+    def _migrate(self):
+        """向后兼容旧工程：v1 默认把监测负责人写成了“黄涛”，升级时清空该旧默认值。"""
+        row = self.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        try:
+            ver = int(row["value"]) if row and row["value"] else 0
+        except (TypeError, ValueError):
+            ver = 0
+        if ver >= 2:
+            return
+        if self.get_meta_value("leader", "") == "黄涛":
+            self.set_meta({"leader": ""})
+        self.set_meta({"schema_version": "2"})
 
     def close(self):
         try:

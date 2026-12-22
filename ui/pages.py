@@ -37,6 +37,7 @@ from PyQt5.QtWidgets import (
 from core.calculator import CalcEngine, excel_round
 from core.validators import validate_number_cell
 from ui.dialogs import AnomalyNoteDialog, ExportDialog, ReportDoneDialog
+from ui.widgets import AppTabBar
 
 BG_VALID = QColor("#ffffff")
 BG_MISSING = QColor("#fde8e8")
@@ -160,10 +161,11 @@ class OverviewPage(QWidget):
         cb.setSpacing(6)
         calc_text = QLabel(
             "水平位移：本次位移 X1 = 1000×(本次X−上次X)，Y1 同理；累计位移 X2 = 1000×(本次X−初始X)，Y2 同理；"
-            "换算至主滑方向位移 = X2×cos235° + Y2×cos145°；平均变化速率 = |换算位移| ÷（本次日期−第1次日期）。\n"
+            "换算至主滑方向位移 = X2×cos235° + Y2×cos145°；平均变化速率 = |换算位移| ÷（本次日期−该点首次观测日期）。\n"
             "竖向位移：本次位移 = 1000×(本次H−上次H)；累计位移 = 1000×(本次H−初始H)；"
-            "平均变化速率 = |累计位移| ÷（本次日期−第1次日期）。\n"
-            "新增点以其第一次开始监测的值为初始值；第1次观测为初始值采集。统计时最大累计位移保留 1 位小数、"
+            "平均变化速率 = |累计位移| ÷（本次日期−该点首次观测日期）。\n"
+            "新增点以其第一次开始监测的值为初始值并起算天数；第1次观测为初始值采集。缺失按“延续上次”时，"
+            "恢复观测首期以新观测值作初始值、累计位移延续此前数值。统计时最大累计位移保留 1 位小数、"
             "最大平均变化速率保留 2 位小数，均按绝对值比较。"
         )
         calc_text.setWordWrap(True)
@@ -245,6 +247,10 @@ class DataPage(QWidget):
         split.setHandleWidth(8)
 
         self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.setTabBar(AppTabBar(self.tabs, pad_h=22, min_w=96, min_h=40))
+        self.tabs.tabBar().setElideMode(Qt.ElideNone)
+        self.tabs.tabBar().setExpanding(False)
         self.h_table = self._make_matrix_table()
         self.v_table = self._make_matrix_table()
         self.tabs.addTab(self.h_table, "水平位移监测数据（X / Y）")
@@ -259,7 +265,7 @@ class DataPage(QWidget):
         rt = QLabel("观测日期")
         rt.setObjectName("sectionTitle")
         rl.addWidget(rt)
-        rn = QLabel("日期可按 YYYY-MM-DD 修改；平均变化速率以“本次日期 − 第1次日期”的天数计算。")
+        rn = QLabel("日期可按 YYYY-MM-DD 修改；平均变化速率以“本次日期 − 该点首次观测日期”的天数计算。")
         rn.setObjectName("muted")
         rn.setWordWrap(True)
         rl.addWidget(rn)
@@ -752,6 +758,7 @@ class CalcPanel(QWidget):
             "ok": "正常",
             "carried": "延续上次",
             "missing": "缺失（留空）",
+            "resumed": "续测（新初始）",
         }
         for i, res in enumerate(block.results):
             t.setRowHeight(i, 26)
