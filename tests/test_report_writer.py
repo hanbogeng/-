@@ -183,7 +183,7 @@ class ReportWriterTests(unittest.TestCase):
         self.assertIn("规定沉降为负，反之为正。", ws_v.cell(vb[0][2] + n1, 2).value or "")
 
     def test_header_footer_borders_and_blue_outer_frame(self):
-        """回归：表头/页脚行与中间数据区同为黑色细边框；每期报表外围为蓝色中等粗细外框。"""
+        """回归：表头/页脚行与中间数据区同为黑色细边框；每期报表外围为蓝色粗外侧框线。"""
         db = self._db("carry")
         path = os.path.join(self.tmp, "边框.xlsx")
         generate_report(db, path, 1, 4)
@@ -197,7 +197,7 @@ class ReportWriterTests(unittest.TestCase):
             self.assertTrue(str(rgb).upper().endswith(color_suffix), f"{msg} color={rgb}")
 
         def blue(side, msg=""):
-            expect(side, "medium", "2E75B6", msg)
+            expect(side, "thick", "2E75B6", msg)
 
         def thin(side, msg=""):
             expect(side, "thin", "000000", msg)

@@ -44,8 +44,8 @@ FMT_DISP = "0.0_ "
 FMT_RATE = "0.00_ "
 FMT_DATE = '"观测日期："yyyy"年"m"月"d"日"'
 
-# 每期报表外边框：蓝色、中等粗细（比内部黑色细边框粗一点），便于在长报表中区分各期
-OUTER_BLUE = Side(style="medium", color="2E75B6")
+# 每期报表外边框：Excel“粗外侧框线”（thick），蓝色，便于在长报表中区分各期
+OUTER_BLUE = Side(style="thick", color="2E75B6")
 
 _UNSET = object()
 
