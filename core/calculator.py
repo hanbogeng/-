@@ -8,8 +8,10 @@
     本次位移Y1 = 1000 * (本次Y - 上次Y)
     累计X2     = 1000 * (本次X - 初始X)
     累计Y2     = 1000 * (本次Y - 初始Y)
-    换算至主滑方向位移 = 累计X2 * cos(235°) + 累计Y2 * cos(145°)
+    换算至主滑方向位移 = 累计X2 * cos(α) + 累计Y2 * sin(α)
+                         （α 为“工程设置”中的主滑方向角度，单位：度；无默认值）
     平均变化速率 = |换算至主滑方向位移| / (本次日期 - 该点首次观测日期)  [天]
+    未设置主滑方向时，水平位移的“换算至主滑方向位移量”和“平均变化速率”不计算（为 None）。
 
 竖向位移（H 单位 m；结果单位为 mm）：
     本次位移 = 1000 * (本次H - 上次H)
@@ -45,8 +47,31 @@ from typing import Dict, List, Optional, Tuple
 from .db import ProjectDB
 from .validators import point_seq
 
-COS_235 = math.cos(math.radians(235.0))
-COS_145 = math.cos(math.radians(145.0))
+def parse_main_slide_angle(raw: Optional[str]) -> Optional[float]:
+    """解析主滑方向角度（度）。空值或非法内容返回 None（不提供默认角度）。"""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    s = s.rstrip("°度").strip()
+    if not s:
+        return None
+    try:
+        angle = float(s)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(angle):
+        return None
+    return angle
+
+
+def project_on_direction(dx_mm: float, dy_mm: float, angle_deg: Optional[float]) -> Optional[float]:
+    """把 X/Y 位移投影到主滑方向：S = ΔX·cos(α) + ΔY·sin(α)。未设置角度返回 None。"""
+    if angle_deg is None or dx_mm is None or dy_mm is None:
+        return None
+    a = math.radians(angle_deg)
+    return dx_mm * math.cos(a) + dy_mm * math.sin(a)
 
 
 def excel_round(value: float, ndigits: int) -> float:
@@ -142,6 +167,8 @@ class CalcEngine:
         self.dates: Dict[int, str] = db.db_dates()
         self.marks: Dict[Tuple[str, int, str], str] = db.get_marks()
         self.points: List[str] = db.points()
+        self.main_slide_angle: Optional[float] = parse_main_slide_angle(
+            db.get_meta_value("main_slide_angle", ""))
 
         h_raw = db.load_h_raw()
         self.h_data: Dict[str, Dict[int, Tuple[float, float]]] = {}
@@ -171,6 +198,10 @@ class CalcEngine:
         }
         self._h_blocks: Dict[int, Block] = {}
         self._v_blocks: Dict[int, Block] = {}
+
+    def series_for(self, kind: str, point: str) -> Dict[int, object]:
+        """返回某点位按期次索引的计算结果（HResult/VResult），供变化曲线图使用。"""
+        return (self._h_series if kind == "H" else self._v_series).get(point, {})
 
     # ------------------------------------------------------------ helpers
     def _days_for(self, first_obs: int, k: int) -> Optional[int]:
@@ -214,13 +245,14 @@ class CalcEngine:
                 cur = mp[k]
                 if k == first:
                     status = "initial" if k == 1 else "new"
+                    zero_proj = 0.0 if self.main_slide_angle is not None else None
                     out[k] = HResult(
                         point=pt, first_obs=first, status=status,
                         init_x=cur[0], init_y=cur[1],
                         cur_x=cur[0], cur_y=cur[1],
                         prev_x=cur[0], prev_y=cur[1],
                         inc_x=0.0, inc_y=0.0, cum_x=0.0, cum_y=0.0,
-                        proj=0.0, rate=0.0,
+                        proj=zero_proj, rate=zero_proj,
                     )
                     baseline = cur
                     seg_ox = seg_oy = 0.0
@@ -235,7 +267,7 @@ class CalcEngine:
                     seg_ox, seg_oy = last_cum_x, last_cum_y
                     baseline = cur
                     cum_x, cum_y = seg_ox, seg_oy
-                    proj = cum_x * COS_235 + cum_y * COS_145
+                    proj = project_on_direction(cum_x, cum_y, self.main_slide_angle)
                     out[k] = HResult(
                         point=pt, first_obs=first, status="resumed",
                         init_x=baseline[0], init_y=baseline[1],
@@ -250,7 +282,7 @@ class CalcEngine:
                     inc_y = 1000.0 * (cur[1] - prev[1])
                     cum_x = seg_ox + 1000.0 * (cur[0] - baseline[0])
                     cum_y = seg_oy + 1000.0 * (cur[1] - baseline[1])
-                    proj = cum_x * COS_235 + cum_y * COS_145
+                    proj = project_on_direction(cum_x, cum_y, self.main_slide_angle)
                     out[k] = HResult(
                         point=pt, first_obs=first, status="ok",
                         init_x=baseline[0], init_y=baseline[1],
@@ -264,7 +296,7 @@ class CalcEngine:
                 last_obs_round = k
             else:
                 if self.policy == "carry":
-                    proj = last_cum_x * COS_235 + last_cum_y * COS_145
+                    proj = project_on_direction(last_cum_x, last_cum_y, self.main_slide_angle)
                     out[k] = HResult(
                         point=pt, first_obs=first, status="carried",
                         init_x=baseline[0], init_y=baseline[1],
@@ -349,8 +381,17 @@ class CalcEngine:
                     )
         return out
 
-    @staticmethod
-    def _summarize(kind: str, k: int, results: List) -> Dict:
+    def _summarize(self, kind: str, k: int, results: List) -> Dict:
+        if kind == "H" and self.main_slide_angle is None:
+            if k == 1:
+                txt = "本次为初始值采集；未设置主滑方向，无法计算换算至主滑方向位移量和平均变化速率。"
+            else:
+                txt = "未设置主滑方向，无法计算换算至主滑方向位移量和平均变化速率。"
+            return {
+                "analysis_text": txt,
+                "max_disp": None, "max_disp_point": None,
+                "max_rate": None, "max_rate_point": None, "valid_count": 0,
+            }
         if k == 1:
             return {
                 "analysis_text": "本次为初始值采集",
@@ -409,8 +450,13 @@ class CalcEngine:
         }
 
     def _compose_notes(self, kind: str, k: int, results: List) -> Tuple[str, str]:
-        base = ("主滑方向位移量为正表示向主滑方向滑动，为负表示向相反方向滑动。"
-                if kind == "H" else "规定沉降为负，反之为正。")
+        if kind == "H":
+            if self.main_slide_angle is None:
+                base = "未设置主滑方向，无法计算换算至主滑方向位移量和平均变化速率，请在“工程设置”中填写主滑方向角度。"
+            else:
+                base = "主滑方向位移量为正表示向主滑方向滑动，为负表示向相反方向滑动。"
+        else:
+            base = "规定沉降为负，反之为正。"
         extras: List[str] = []
         for r in results:
             if r.status == "carried":
@@ -510,6 +556,7 @@ class CalcEngine:
     def stats(self) -> Dict:
         marks = len(self.marks)
         return {
+            "main_slide_angle": self.main_slide_angle,
             "h_rounds": len(self.h_rounds),
             "v_rounds": len(self.v_rounds),
             "h_max_obs": self.h_max_obs,

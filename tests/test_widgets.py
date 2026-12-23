@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """页签栏尺寸回归：按文字实际宽度计算标签宽度，避免高 DPI/样式表下首末文字被裁切。"""
 import os
+import shutil
+import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtGui import QFont, QFontMetrics
 from PyQt5.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QTabWidget, QWidget
 
-from ui.dialogs import RoundConflictDialog
+from ui.dialogs import ChartExportDialog, RoundConflictDialog, SettingsDialog
 from ui.styles import QSS
 from ui.widgets import AppTabBar
 
@@ -60,7 +63,7 @@ class AppTabBarTests(unittest.TestCase):
     def test_main_tab_width_fits_text(self):
         tabs = QTabWidget()
         tabs.setTabBar(AppTabBar(tabs))
-        for t in ("工程概述", "数据汇总", "计算核对", "报表输出"):
+        for t in ("工程概览", "数据汇总", "计算核对", "变化曲线图", "报表输出"):
             tabs.addTab(QWidget(), t)
         bar = tabs.tabBar()
         for i in range(tabs.count()):
@@ -118,6 +121,101 @@ class RoundConflictDialogTests(unittest.TestCase):
         dlg2 = RoundConflictDialog(None, self._conflicts())
         dlg2._choose_overwrite()
         self.assertEqual((dlg2.choice, dlg2.result()), ("overwrite", QDialog.Accepted))
+
+
+class ChartExportDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setStyle("Fusion")
+        cls.app.setFont(QFont("Microsoft YaHei UI", 9))
+        cls.app.setStyleSheet(QSS)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="jcchartdlg_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_title_sync_default_path_and_accept(self):
+        dlg = ChartExportDialog(None, "水平位移变化曲线图", self.tmp, "测试工程", "H")
+        self.assertEqual(dlg.title_edit.text(), "水平位移变化曲线图")
+        self.assertTrue(dlg.path_edit.text().endswith("测试工程_水平位移变化曲线图.png"))
+        self.assertTrue(dlg.path_edit.text().startswith(os.path.abspath(self.tmp)))
+        # 修改图名时默认路径自动同步
+        dlg.title_edit.setText("自定义图名")
+        dlg._on_title_edited("自定义图名")
+        self.assertTrue(dlg.path_edit.text().endswith("测试工程_自定义图名.png"))
+        dlg._accept()
+        self.assertEqual(dlg.result(), QDialog.Accepted)
+        self.assertEqual(dlg.result_title, "自定义图名")
+        self.assertTrue(dlg.result_path.endswith("测试工程_自定义图名.png"))
+        self.assertTrue(os.path.isabs(dlg.result_path))
+
+    def test_manual_path_not_overwritten_by_title_and_ext_added(self):
+        dlg = ChartExportDialog(None, "图", self.tmp, "工程", "V")
+        custom = os.path.join(self.tmp, "手动文件")
+        dlg.path_edit.setText(custom)
+        dlg._on_path_edited(custom)
+        dlg.title_edit.setText("新图名")
+        dlg._on_title_edited("新图名")
+        self.assertEqual(dlg.path_edit.text(), custom)
+        dlg._accept()
+        self.assertEqual(dlg.result(), QDialog.Accepted)
+        self.assertEqual(dlg.result_path, os.path.abspath(custom) + ".png")
+
+    def test_empty_title_rejected(self):
+        dlg = ChartExportDialog(None, "图", self.tmp, "工程", "H")
+        dlg.title_edit.setText("   ")
+        calls = []
+        with patch("ui.dialogs.QMessageBox.warning",
+                   side_effect=lambda parent, title, text: calls.append((title, text))):
+            dlg._accept()
+        self.assertTrue(calls)
+        self.assertNotEqual(dlg.result(), QDialog.Accepted)
+        self.assertEqual(dlg.result_title, "")
+
+
+class SettingsAngleDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setStyle("Fusion")
+        cls.app.setFont(QFont("Microsoft YaHei UI", 9))
+        cls.app.setStyleSheet(QSS)
+
+    def _dlg(self):
+        return SettingsDialog(None, {"name": "测试工程", "main_slide_angle": ""})
+
+    def test_angle_empty_or_valid_saved(self):
+        dlg = self._dlg()
+        self.assertIn("main_slide_angle", dlg.edits)
+        dlg._accept()
+        self.assertEqual(dlg.result(), QDialog.Accepted)
+        self.assertEqual(dlg.result_meta["main_slide_angle"], "")
+
+        dlg2 = self._dlg()
+        dlg2.edits["main_slide_angle"].setText("235°")
+        dlg2._accept()
+        self.assertEqual(dlg2.result(), QDialog.Accepted)
+        self.assertEqual(dlg2.result_meta["main_slide_angle"], "235")
+
+        dlg3 = self._dlg()
+        dlg3.edits["main_slide_angle"].setText("235.5")
+        dlg3._accept()
+        self.assertEqual(dlg3.result_meta["main_slide_angle"], "235.5")
+
+    def test_invalid_angle_rejected(self):
+        for bad in ("abc", "-10", "361", "nan"):
+            dlg = self._dlg()
+            dlg.edits["main_slide_angle"].setText(bad)
+            calls = []
+            with patch("ui.dialogs.QMessageBox.warning",
+                       side_effect=lambda parent, title, text: calls.append((title, text))):
+                dlg._accept()
+            self.assertTrue(calls, bad)
+            self.assertNotEqual(dlg.result(), QDialog.Accepted, bad)
+            self.assertIn("主滑方向", calls[0][0] + calls[0][1])
 
 
 if __name__ == "__main__":

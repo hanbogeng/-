@@ -5,7 +5,14 @@ import shutil
 import tempfile
 import unittest
 
-from core.calculator import CalcEngine, excel_round, fmt_excel_number
+from core.calculator import (
+    CalcEngine,
+    excel_round,
+    fmt_excel_number,
+    parse_main_slide_angle,
+    project_on_direction,
+)
+import core.calculator as calculator_module
 from core.db import ProjectDB, ProjectError
 from tests.support import base_dataset, make_project
 
@@ -316,6 +323,7 @@ class CalculatorTests(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="jcrate_")
         self.addCleanup(shutil.rmtree, tmp, True)
         db = ProjectDB.create(os.path.join(tmp, "rate.db"), "速率")
+        db.set_meta({"main_slide_angle": "235"})
         db.add_manual_round(1, "2026-12-22", [
             {"point": "JC1", "x": 3518305.5526, "y": 408280.4593, "h": 1244.0816},
             {"point": "JC2", "x": 3518323.7413, "y": 408263.5316, "h": 1244.1859},
@@ -456,6 +464,81 @@ class CalculatorTests(unittest.TestCase):
         e4 = CalcEngine(db)
         self.assertNotIn(2, e4.h_rounds)
         self.assertIsNone(e4.h_block(2))
+
+    # ------------------------------------------------------ 主滑方向设置
+    def test_no_default_main_slide_angle_disables_projection(self):
+        """主滑方向无默认值：未填写时不计算换算位移量和平均变化速率。"""
+        self.assertFalse(hasattr(calculator_module, "COS_235"))
+        self.assertFalse(hasattr(calculator_module, "COS_145"))
+        db = make_project(self.tmp, self.h, self.v, self.dates, policy="carry",
+                          name="未设主滑方向", main_slide_angle="")
+        self.addCleanup(db.close)
+        blank = ProjectDB.create(os.path.join(self.tmp, "newblank.db"), "空")
+        self.assertEqual(blank.get_meta()["main_slide_angle"], "")
+        blank.close()
+        self.assertEqual(db.get_meta()["main_slide_angle"], "")
+        e = CalcEngine(db)
+        self.assertIsNone(e.main_slide_angle)
+        b1 = e.h_block(1)
+        r1 = next(r for r in b1.results if r.point == "JC1")
+        self.assertIsNone(r1.proj)
+        self.assertIsNone(r1.rate)
+        b2 = e.h_block(2)
+        r2 = next(r for r in b2.results if r.point == "JC1")
+        # X/Y 累计位移仍计算，但不投影、不算速率
+        self.assertAlmostEqual(r2.cum_x, 2.0)
+        self.assertAlmostEqual(r2.cum_y, 1.0)
+        self.assertIsNone(r2.proj)
+        self.assertIsNone(r2.rate)
+        self.assertEqual(b2.valid_count, 0)
+        self.assertIsNone(b2.max_disp)
+        self.assertIsNone(b2.max_rate)
+        self.assertIn("未设置主滑方向", b2.analysis_text)
+        self.assertIn("未设置主滑方向", b2.note_text)
+        self.assertNotIn("主滑方向位移量为正", b2.note_text)
+        # 竖向位移及速率不受影响
+        vb2 = e.v_block(2)
+        v1 = next(r for r in vb2.results if r.point == "JC1")
+        self.assertAlmostEqual(v1.cum_h, -2.0)
+        self.assertAlmostEqual(v1.rate, 1.0)
+
+    def test_custom_main_slide_angle_formula(self):
+        """投影公式 S = ΔX·cos(α) + ΔY·sin(α)，由工程设置决定且可随时更换。"""
+        db = make_project(self.tmp, self.h, self.v, self.dates, policy="carry",
+                          name="自定义角度", main_slide_angle="90")
+        self.addCleanup(db.close)
+        e = CalcEngine(db)
+        self.assertEqual(e.main_slide_angle, 90.0)
+        r = next(r for r in e.h_block(2).results if r.point == "JC1")
+        self.assertAlmostEqual(r.cum_x, 2.0)
+        self.assertAlmostEqual(r.cum_y, 1.0)
+        self.assertAlmostEqual(r.proj, 1.0)
+        self.assertAlmostEqual(r.rate, 0.5)
+        # 改为 0° → 投影只取 ΔX
+        db.set_meta({"main_slide_angle": "0"})
+        e2 = CalcEngine(db)
+        r2 = next(r for r in e2.h_block(2).results if r.point == "JC1")
+        self.assertAlmostEqual(r2.proj, 2.0)
+        self.assertAlmostEqual(r2.rate, 1.0)
+        # 文本中不再硬编码 235/145
+        self.assertAlmostEqual(project_on_direction(2.0, 1.0, 45.0), 3.0 / math.sqrt(2.0))
+        self.assertNotIn("235", e2.h_block(2).note_text)
+        # 清空设置后恢复为不计算
+        db.set_meta({"main_slide_angle": ""})
+        e3 = CalcEngine(db)
+        self.assertIsNone(e3.main_slide_angle)
+        self.assertIsNone(next(r for r in e3.h_block(2).results if r.point == "JC1").proj)
+
+    def test_parse_main_slide_angle(self):
+        self.assertIsNone(parse_main_slide_angle(None))
+        self.assertIsNone(parse_main_slide_angle(""))
+        self.assertIsNone(parse_main_slide_angle("   "))
+        self.assertIsNone(parse_main_slide_angle("abc"))
+        self.assertIsNone(parse_main_slide_angle("nan"))
+        self.assertIsNone(parse_main_slide_angle("inf"))
+        self.assertEqual(parse_main_slide_angle("235"), 235.0)
+        self.assertEqual(parse_main_slide_angle("235°"), 235.0)
+        self.assertEqual(parse_main_slide_angle(" 235.5 度 "), 235.5)
 
 
 class LeaderMigrationTests(unittest.TestCase):

@@ -35,6 +35,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from core.calculator import parse_main_slide_angle
 from core.validators import point_seq, validate_number_cell
 
 
@@ -179,6 +180,7 @@ class NewProjectDialog(QDialog):
 class SettingsDialog(QDialog):
     FIELDS = [
         ("name", "工程名称", "显示在报表的“项目名称”中"),
+        ("main_slide_angle", "主滑方向 α（°）", "填写主滑方向角度，例如 235；不填则不计算主滑方向位移与速率"),
         ("weather", "天气", "显示在报表右上角"),
         ("observer", "观测", "水平/竖向报表表头“观测”"),
         ("calculator", "计算", "水平位移报表表头“计算”"),
@@ -199,7 +201,9 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(12)
         layout.addWidget(_title("工程设置"))
-        layout.addWidget(_hint("这些内容会写入监测报表的表头/页脚；修改工程名称不会改变工程文件名。"))
+        layout.addWidget(_hint("这些内容会写入监测报表的表头/页脚；修改工程名称不会改变工程文件名。"
+                               "主滑方向用于水平位移投影：换算位移 = ΔX·cos(α) + ΔY·sin(α)，"
+                               "未填写时无法计算水平位移的换算至主滑方向位移量和平均变化速率。"))
 
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -245,8 +249,20 @@ class SettingsDialog(QDialog):
         if not name:
             QMessageBox.warning(self, "提示", "工程名称不能为空。")
             return
+        angle_raw = self.edits["main_slide_angle"].text().strip()
+        if angle_raw:
+            angle = parse_main_slide_angle(angle_raw)
+            if angle is None or not (0.0 <= angle <= 360.0):
+                QMessageBox.warning(
+                    self, "主滑方向不合法",
+                    "请输入 0～360 之间的数字作为主滑方向角度（单位：度），或留空表示不设置主滑方向。")
+                return
+            angle_txt = f"{angle:g}"
+        else:
+            angle_txt = ""
         data = {k: self.edits[k].text().strip() for k, _, _ in self.FIELDS}
         data["name"] = name
+        data["main_slide_angle"] = angle_txt
         data["missing_policy"] = self.policy_combo.currentData()
         self.result_meta = data
         self.accept()
@@ -777,6 +793,126 @@ class ExportDialog(QDialog):
                 QMessageBox.critical(self, "无法创建目录", f"无法创建输出目录：\n{exc}")
                 return
         self.result_range = (start, end)
+        self.result_path = path
+        self.accept()
+
+
+class ChartExportDialog(QDialog):
+    """输出变化曲线图：自定义图名（与图片标题同步）及保存路径。"""
+
+    IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp")
+
+    def __init__(self, parent, default_title: str, project_dir: str,
+                 project_name: str = "", kind: str = "H"):
+        super().__init__(parent)
+        self.setWindowTitle("输出变化曲线图")
+        self.setMinimumWidth(600)
+        self._project_dir = project_dir or "."
+        self._project_name = (project_name or "").strip()
+        self._auto_path = True
+        self.result_title = ""
+        self.result_path = ""
+        kind_label = "水平位移" if kind == "H" else "竖向位移"
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(11)
+        layout.addWidget(_title("输出变化曲线图"))
+        layout.addWidget(_hint(
+            f"将当前勾选的监测点{kind_label}变化曲线输出为图片文件；"
+            "图名可自定义，图片顶部标题会与所填图名保持一致。"))
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(10)
+        self.title_edit = QLineEdit(default_title)
+        self.title_edit.setPlaceholderText("请输入曲线图图名")
+        form.addRow("图名：", self.title_edit)
+
+        default_path = os.path.join(self._project_dir, self._default_filename(default_title))
+        self.path_edit = QLineEdit(default_path)
+        self.path_edit.setCursorPosition(0)
+        browse = QPushButton("浏览…")
+        browse.clicked.connect(self._browse)
+        prow = QHBoxLayout()
+        prow.setSpacing(6)
+        prow.addWidget(self.path_edit, 1)
+        prow.addWidget(browse)
+        pw = QWidget()
+        pw.setLayout(prow)
+        prow.setContentsMargins(0, 0, 0, 0)
+        form.addRow("保存为：", pw)
+        layout.addLayout(form)
+
+        layout.addWidget(_hint("支持 PNG、JPG、BMP 图片格式；默认保存到工程文件所在目录。"))
+        self.title_edit.textEdited.connect(self._on_title_edited)
+        self.path_edit.textEdited.connect(self._on_path_edited)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        cancel = QPushButton("取消")
+        ok = QPushButton("输出曲线图")
+        ok.setObjectName("primaryBtn")
+        ok.setDefault(True)
+        cancel.clicked.connect(self.reject)
+        ok.clicked.connect(self._accept)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        layout.addLayout(btns)
+
+    def _default_filename(self, title: str) -> str:
+        title = (title or "").strip() or "变化曲线图"
+        name = f"{self._project_name}_{title}" if self._project_name else title
+        return _invalid_filename(name) + ".png"
+
+    def _on_title_edited(self, text: str):
+        if not self._auto_path:
+            return
+        self.path_edit.setText(os.path.join(self._project_dir, self._default_filename(text)))
+        self.path_edit.setCursorPosition(0)
+
+    def _on_path_edited(self, _text: str):
+        self._auto_path = False
+
+    def _browse(self):
+        path, _flt = QFileDialog.getSaveFileName(
+            self, "保存变化曲线图", self.path_edit.text().strip() or self._project_dir,
+            "PNG 图片 (*.png);;JPEG 图片 (*.jpg *.jpeg);;BMP 图片 (*.bmp)")
+        if path:
+            self._auto_path = False
+            if os.path.splitext(path)[1].lower() not in self.IMAGE_EXTS:
+                path += ".png"
+            self.path_edit.setText(path)
+            self.path_edit.setCursorPosition(0)
+
+    def _accept(self):
+        title = self.title_edit.text().strip()
+        if not title:
+            QMessageBox.warning(self, "提示", "请输入曲线图图名。")
+            return
+        path = self.path_edit.text().strip()
+        if not path:
+            QMessageBox.warning(self, "提示", "请选择曲线图保存路径。")
+            return
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in self.IMAGE_EXTS:
+            path += ".png"
+        path = os.path.abspath(path)
+        if os.path.exists(path):
+            ret = QMessageBox.question(
+                self, "覆盖确认", f"文件已存在：\n{path}\n\n是否覆盖？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ret != QMessageBox.Yes:
+                return
+        parent_dir = os.path.dirname(path)
+        if parent_dir and not os.path.isdir(parent_dir):
+            try:
+                os.makedirs(parent_dir, exist_ok=True)
+            except Exception as exc:
+                QMessageBox.critical(self, "无法创建目录", f"无法创建输出目录：\n{exc}")
+                return
+        self.result_title = title
         self.result_path = path
         self.accept()
 

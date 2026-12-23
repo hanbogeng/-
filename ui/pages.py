@@ -104,13 +104,15 @@ class OverviewPage(QWidget):
         b1 = QPushButton("手动输入本次观测")
         b2 = QPushButton("导入 Excel 表格")
         b3 = QPushButton("查看计算结果")
+        b_chart = QPushButton("查看变化曲线图")
         b4 = QPushButton("输出监测报表")
         b4.setObjectName("primaryBtn")
         b1.clicked.connect(self.main.action_manual_input)
         b2.clicked.connect(self.main.action_import_table)
         b3.clicked.connect(lambda: self.main.show_tab(2))
-        b4.clicked.connect(lambda: self.main.show_tab(3))
-        for b in (b1, b2, b3, b4):
+        b_chart.clicked.connect(lambda: self.main.show_tab(3))
+        b4.clicked.connect(lambda: self.main.show_tab(4))
+        for b in (b1, b2, b3, b_chart, b4):
             quick.addWidget(b)
         quick.addStretch(1)
         root.addLayout(quick)
@@ -153,6 +155,23 @@ class OverviewPage(QWidget):
             grid.setColumnStretch(c, 1)
         root.addLayout(grid)
 
+        # 主滑方向设置状态（整行卡片）
+        slide_card = QFrame()
+        slide_card.setObjectName("card")
+        scl = QVBoxLayout(slide_card)
+        scl.setContentsMargins(14, 8, 14, 9)
+        scl.setSpacing(3)
+        slide_title = QLabel("主滑方向（水平位移投影）")
+        slide_title.setObjectName("cardTitle")
+        slide_val = QLabel("—")
+        slide_val.setObjectName("cardValue")
+        slide_val.setWordWrap(True)
+        slide_val.setStyleSheet("font-size: 10pt; font-weight: 600; color: #12325c;")
+        scl.addWidget(slide_title)
+        scl.addWidget(slide_val)
+        grid.addWidget(slide_card, 2, 0, 1, 4)
+        self.cards["main_slide"] = slide_val
+
         body = QHBoxLayout()
         body.setSpacing(12)
 
@@ -161,7 +180,9 @@ class OverviewPage(QWidget):
         cb.setSpacing(6)
         calc_text = QLabel(
             "水平位移：本次位移 X1 = 1000×(本次X−上次X)，Y1 同理；累计位移 X2 = 1000×(本次X−初始X)，Y2 同理；"
-            "换算至主滑方向位移 = X2×cos235° + Y2×cos145°；平均变化速率 = |换算位移| ÷（本次日期−该点首次观测日期）。\n"
+            "换算至主滑方向位移 S = X2×cos(α) + Y2×sin(α)（α 为主滑方向角度，在“工程设置”中填写，无默认值）；"
+            "平均变化速率 = |换算位移| ÷（本次日期−该点首次观测日期）。未设置主滑方向时不计算水平位移的"
+            "换算至主滑方向位移量和平均变化速率。\n"
             "竖向位移：本次位移 = 1000×(本次H−上次H)；累计位移 = 1000×(本次H−初始H)；"
             "平均变化速率 = |累计位移| ÷（本次日期−该点首次观测日期）。\n"
             "新增点以其第一次开始监测的值为初始值并起算天数；第1次观测为初始值采集。点位中断后恢复观测的首期，"
@@ -178,10 +199,11 @@ class OverviewPage(QWidget):
         fb = QVBoxLayout(flow_box)
         flow = QLabel(
             "1. 数据输入：窗口左上角“数据输入”可选择“手动输入”新增一次观测，或“输入表格”导入 Excel 监测数据表"
-            "（支持分段提交：按表头“第N次 / 观测值N”自动续接当前期次；重复提交已有期次时只更新不累加）。\n"
+            "（支持分段提交：按表头“第N次 / 观测值N”自动续接当前期次；重复提交已有期次时逐项校验，数据一致不重复累加，不一致时由您选择保留原数据或覆盖）。\n"
             "2. 数据汇总：在“数据汇总”中查看/修改往期数据与观测日期，修改后自动重新计算并保存到工程数据库。\n"
             "3. 计算核对：在“计算核对”中按观测期次查看计算值；计算结果只读，可对存疑点位标记异常并填写备注。\n"
-            "4. 报表输出：在“报表输出”中选择全部或指定期次范围，生成包含水平/竖向两个工作表的监测报表。"
+            "4. 变化曲线图：根据计算出的换算至主滑方向位移量（水平）或累计位移量（竖向）绘制曲线，勾选监测点可实时调整，可自定义图名输出图片。\n"
+            "5. 报表输出：在“报表输出”中选择全部或指定期次范围，生成包含水平/竖向两个工作表的监测报表。"
         )
         flow.setWordWrap(True)
         flow.setStyleSheet("color:#374151; line-height:160%;")
@@ -215,6 +237,13 @@ class OverviewPage(QWidget):
             self.cards["date_range"].setText("—（请在“数据汇总”中补充观测日期）" if (e.h_rounds or e.v_rounds) else "—")
         self.cards["missing"].setText(
             f"水平缺失 {st['h_missing']} 格 / 竖向缺失 {st['v_missing']} 格；异常标记 {st['marks']} 处")
+        angle = e.main_slide_angle
+        if angle is None:
+            self.cards["main_slide"].setText("未设置（请在“工程设置”中填写主滑方向角度 α，无需默认值）")
+        else:
+            self.cards["main_slide"].setText(
+                f"α = {angle:g}°　换算公式：S = ΔX·cos(α) + ΔY·sin(α)")
+        self.cards["main_slide"].setToolTip("主滑方向用于将水平位移 X/Y 投影到主滑方向；未设置时不计算换算至主滑方向位移量和平均变化速率。")
 
 
 # =============================================================================
@@ -781,7 +810,10 @@ class CalcPanel(QWidget):
                 else:
                     st = status_labels[res.status]
                     if res.status == "ok" and res.rate is None:
-                        st = "正常·缺日期"
+                        if e.main_slide_angle is None:
+                            st = "正常·未设主滑方向"
+                        else:
+                            st = "正常·缺日期"
                     vals = [
                         res.point, st,
                         _fmt(res.init_x, 4), _fmt(res.init_y, 4),

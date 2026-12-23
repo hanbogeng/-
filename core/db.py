@@ -22,6 +22,7 @@ DEFAULT_META: Dict[str, str] = {
     "recorder": "XXX",
     "leader": "",
     "unit": "XXXX有限责任公司",
+    "main_slide_angle": "",
     "missing_policy": "carry",
     "schema_version": "2",
 }

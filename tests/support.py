@@ -22,8 +22,11 @@ def make_parsed(h, v, dates, h_max_obs=None, v_max_obs=None) -> ParsedWorkbook:
     return p
 
 
-def make_project(tmpdir: str, h, v, dates, policy: str = "carry", name: str = "测试工程") -> ProjectDB:
+def make_project(tmpdir: str, h, v, dates, policy: str = "carry", name: str = "测试工程",
+                 main_slide_angle: str = "235") -> ProjectDB:
     db = ProjectDB.create(os.path.join(tmpdir, name + ".db"), name)
+    if main_slide_angle is not None:
+        db.set_meta({"main_slide_angle": main_slide_angle})
     db.replace_all(make_parsed(h, v, dates), policy=policy)
     return db
 

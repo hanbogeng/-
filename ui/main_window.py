@@ -46,6 +46,7 @@ from ui.dialogs import (
     RoundConflictDialog,
     SettingsDialog,
 )
+from ui.chart_page import ChartPage
 from ui.pages import CalcPage, DataPage, ExportPage, OverviewPage
 from ui.widgets import AppTabBar
 
@@ -293,10 +294,12 @@ class MainWindow(QMainWindow):
         self.overview_page = OverviewPage(self)
         self.data_page = DataPage(self)
         self.calc_page = CalcPage(self)
+        self.chart_page = ChartPage(self)
         self.export_page = ExportPage(self)
         self.tabs.addTab(self.overview_page, "工程概览")
         self.tabs.addTab(self.data_page, "数据汇总")
         self.tabs.addTab(self.calc_page, "计算核对")
+        self.tabs.addTab(self.chart_page, "变化曲线图")
         self.tabs.addTab(self.export_page, "报表输出")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         bl.addWidget(self.tabs, 1)
@@ -317,6 +320,7 @@ class MainWindow(QMainWindow):
         self.overview_page.refresh()
         self.data_page.refresh()
         self.calc_page.refresh(preserve=False)
+        self.chart_page.refresh(preserve=True)
         self.export_page.refresh()
 
     def _on_tab_changed(self, index: int):
@@ -325,6 +329,8 @@ class MainWindow(QMainWindow):
         elif index == 2 and self.calc_page.dirty:
             self.calc_page.refresh(preserve=True)
         elif index == 3:
+            self.chart_page.refresh(preserve=True)
+        elif index == 4:
             self.export_page.refresh()
         elif index == 1:
             # 从其他页面返回时刷新（例如外部替换后）
@@ -339,6 +345,7 @@ class MainWindow(QMainWindow):
         self.overview_page.refresh()
         self.data_page.refresh_styles()
         self.calc_page.dirty = True
+        self.chart_page.dirty = True
         self.export_page.dirty = True
         self.statusBar().showMessage("已保存修改并重新计算。", 6000)
 
@@ -346,6 +353,7 @@ class MainWindow(QMainWindow):
         self.engine = CalcEngine(self.db)
         self.calc_page.refresh(preserve=True)
         self.overview_page.refresh()
+        self.chart_page.dirty = True
         self.export_page.dirty = True
         self.statusBar().showMessage(message, 6000)
 

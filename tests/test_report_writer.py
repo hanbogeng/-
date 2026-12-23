@@ -424,6 +424,35 @@ class ReportWriterTests(unittest.TestCase):
         note = ws2.cell(rs, 2).value
         self.assertIn("异常标记：JC1（疑似扰动）", note)
 
+    def test_no_main_slide_angle_leaves_horizontal_projection_blank(self):
+        db = make_project(self.tmp, self.h, self.v, self.dates, policy="carry",
+                          name="未设置主滑方向报表", main_slide_angle="")
+        self.addCleanup(db.close)
+        path = os.path.join(self.tmp, "noangle.xlsx")
+        info = generate_report(db, path, 1, 4)
+        self.assertEqual((info["h_blocks"], info["v_blocks"]), (4, 4))
+        wb = openpyxl.load_workbook(path)
+        ws_h, ws_v = wb["水平位移监测报表"], wb["竖向位移监测报表"]
+        hb = find_blocks(ws_h, "水平位移监测数据报表")
+        vb = find_blocks(ws_v, "竖向位移监测数据报表", 5)
+        # 第2次 JC1：坐标与累计 X/Y 正常写入，但换算至主滑方向位移与平均变化速率留空
+        _, r0, ds, pts = hb[1]
+        row = ds + pts.index("JC1")
+        self.assertAlmostEqual(ws_h.cell(row, 10).value, 2.0, places=6)
+        self.assertAlmostEqual(ws_h.cell(row, 11).value, 1.0, places=6)
+        self.assertIsNone(ws_h.cell(row, 12).value)
+        self.assertIsNone(ws_h.cell(row, 13).value)
+        analysis = ws_h.cell(ds + len(pts), 8).value
+        self.assertIn("未设置主滑方向", analysis)
+        note = ws_h.cell(ds + len(pts), 2).value
+        self.assertIn("未设置主滑方向", note)
+        # 竖向位移与速率不受主滑方向影响
+        _, vr0, vds, vpts = vb[1]
+        vrow = vds + vpts.index("JC1")
+        self.assertAlmostEqual(ws_v.cell(vrow, 6).value, -2.0, places=6)
+        self.assertAlmostEqual(ws_v.cell(vrow, 7).value, 1.0, places=6)
+        wb.close()
+
     def test_only_one_type_present(self):
         db = self._db("carry", v={})
         path = os.path.join(self.tmp, "h_only.xlsx")

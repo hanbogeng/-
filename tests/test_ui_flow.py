@@ -4,6 +4,7 @@
 使用离屏平台运行，避免测试时弹出窗口；如本机无 offscreen 插件会自动回退。
 """
 import datetime as dt
+import math
 import os
 import shutil
 import tempfile
@@ -12,7 +13,7 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtCore import QItemSelectionModel, QModelIndex
-from PyQt5.QtGui import QFont
+from PyQt5.QtGui import QFont, QImage
 from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
 
 from ui.styles import QSS
@@ -21,6 +22,7 @@ from core.db import ProjectDB
 import ui.main_window as mw
 from ui.dialogs import (
     AnomalyNoteDialog,
+    ChartExportDialog,
     ErrorListDialog,
     ExportDialog,
     MissingPolicyDialog,
@@ -157,6 +159,158 @@ class UIFlowTests(unittest.TestCase):
         wb = openpyxl.load_workbook(seen["path"], read_only=True)
         self.assertEqual(wb.sheetnames, ["水平位移监测报表", "竖向位移监测报表"])
         wb.close()
+
+    def test_chart_page_tab_order_angle_realtime_and_export(self):
+        """变化曲线图：位于计算核对与报表输出之间；主滑方向校验、实时勾选与自定义图名导出。"""
+        win = self.win
+        labels = [win.tabs.tabText(i) for i in range(win.tabs.count())]
+        self.assertEqual(labels, ["工程概览", "数据汇总", "计算核对", "变化曲线图", "报表输出"])
+        self.assertEqual(win.tabs.currentIndex(), 0)
+        # 初始未设置主滑方向
+        self.assertIn("未设置", win.overview_page.cards["main_slide"].text())
+
+        h = {
+            "JC1": {1: (100.0000, 200.0000), 2: (100.0010, 200.0020), 3: (100.0030, 200.0040)},
+            "JC2": {1: (101.0000, 201.0000), 2: (101.0020, 201.0010), 3: (101.0050, 201.0030)},
+            "JC3": {2: (102.0000, 202.0000), 3: (102.0010, 202.0040)},
+        }
+        v = {
+            "JC1": {1: 50.0000, 2: 49.9980, 3: 49.9960},
+            "JC2": {1: 60.0000, 2: 59.9990, 3: 59.9950},
+            "JC3": {2: 30.0000, 3: 30.0020},
+        }
+        f = os.path.join(self.tmp, "chartdata.xlsx")
+        build_xlsx(f, h, v, {1: dt.date(2025, 1, 1)}, n_obs=3, start_round=1)
+        self._import(f)
+        self.assertEqual(win.tabs.count(), 5)
+
+        win.show_tab(3)
+        for _ in range(8):
+            self.app.processEvents()
+        cp = win.chart_page
+        hp, vp = cp.h_panel, cp.v_panel
+        self.assertEqual([cp.tabs.tabText(i) for i in range(cp.tabs.count())],
+                         ["水平位移变化曲线", "竖向位移变化曲线"])
+        # 水平曲线未设置主滑方向不可绘制，导出按钮禁用；竖向曲线不受影响
+        self.assertIn("未设置主滑方向", hp.data.error)
+        self.assertFalse(hp.export_btn.isEnabled())
+        self.assertFalse(vp.data.error)
+        self.assertEqual(vp.data.y_upper, 10.0)
+        self.assertEqual(vp.data.y_ticks[-1], 10.0)
+        self.assertEqual([s.point for s in vp.data.series], ["JC1", "JC2", "JC3"])
+        self.assertEqual(vp.data.start_date, dt.date(2025, 1, 1))
+        self.assertEqual(vp.data.x_ticks[0].label, "2025/01/01")
+
+        # 工程设置填写主滑方向后才能计算并绘制水平曲线
+        def settings_exec(dlg):
+            dlg.edits["main_slide_angle"].setText("235")
+            dlg._accept()
+            return dlg.result()
+
+        orig_s = SettingsDialog.exec_
+        SettingsDialog.exec_ = settings_exec
+        try:
+            win.open_settings()
+        finally:
+            SettingsDialog.exec_ = orig_s
+        self.assertEqual(win.meta["main_slide_angle"], "235")
+        self.assertIn("235", win.overview_page.cards["main_slide"].text())
+        win.show_tab(3)
+        for _ in range(8):
+            self.app.processEvents()
+        self.assertFalse(hp.data.error)
+        self.assertEqual(len(hp._boxes), 3)
+        self.assertEqual({s.point for s in hp.data.series}, {"JC1", "JC2", "JC3"})
+        r2 = next(r for r in win.engine.h_block(2).results if r.point == "JC1")
+        self.assertAlmostEqual(r2.proj, 1.0 * math.cos(math.radians(235.0))
+                               + 2.0 * math.sin(math.radians(235.0)), places=9)
+
+        # 实时勾选：取消 JC2 → 立即只剩 JC1、JC3；再勾回恢复
+        hp._boxes["JC2"].setChecked(False)
+        self.app.processEvents()
+        self.assertEqual([s.point for s in hp.data.series], ["JC1", "JC3"])
+        self.assertIn("已选 2 个点", hp.count_label.text())
+        self.assertTrue(hp.export_btn.isEnabled())
+        hp._boxes["JC2"].setChecked(True)
+        self.app.processEvents()
+        self.assertEqual({s.point for s in hp.data.series}, {"JC1", "JC2", "JC3"})
+        # 清空/全选
+        hp._clear_all()
+        self.assertFalse(hp.data.has_data)
+        self.assertFalse(hp.export_btn.isEnabled())
+        hp._select_all()
+        self.assertTrue(hp.data.has_data)
+
+        # 输出曲线图：弹窗自定义图名，与导出图片标题同步
+        out_h = os.path.join(self.tmp, "自定义水平曲线.png")
+        seen = {}
+
+        def export_exec(dlg):
+            seen["default_title"] = dlg.title_edit.text()
+            seen["auto_path"] = dlg.path_edit.text()
+            dlg.title_edit.setText("自定义水平曲线标题")
+            dlg._on_title_edited("自定义水平曲线标题")
+            seen["synced_path"] = dlg.path_edit.text()
+            dlg.path_edit.setText(out_h)
+            dlg._on_path_edited(out_h)
+            dlg._accept()
+            return dlg.result()
+
+        orig_e = ChartExportDialog.exec_
+        ChartExportDialog.exec_ = export_exec
+        try:
+            CALLS.clear()
+            hp._open_export_dialog()
+        finally:
+            ChartExportDialog.exec_ = orig_e
+        self.assertEqual(seen.get("default_title"), "水平位移变化曲线图")
+        self.assertTrue(seen.get("auto_path", "").endswith("_水平位移变化曲线图.png"))
+        self.assertTrue(seen.get("synced_path", "").endswith("_自定义水平曲线标题.png"))
+        self.assertTrue(os.path.isfile(out_h))
+        img = QImage(out_h)
+        self.assertEqual((img.width(), img.height()), (1600, 1000))
+        # 图片非空白（存在非白像素）
+        non_white = 0
+        for yy in range(0, img.height(), 20):
+            for xx in range(0, img.width(), 20):
+                c = img.pixelColor(xx, yy)
+                if c.red() < 250 or c.green() < 250 or c.blue() < 250:
+                    non_white += 1
+        self.assertGreater(non_white, 5)
+        self.assertEqual(hp.current_title, "自定义水平曲线标题")
+        self.assertEqual(hp.data.title, "自定义水平曲线标题")
+        done = last_call(lambda x: x[0] == "info" and x[1] == "输出完成")
+        self.assertIsNotNone(done, CALLS)
+        self.assertIn("自定义水平曲线标题", done[2])
+        self.assertIn(out_h, done[2])
+
+        # 竖向曲线导出（固定最大值 10）且使用独立自定义图名
+        out_v = os.path.join(self.tmp, "竖向曲线.jpg")
+        seen_v = {}
+
+        def export_v_exec(dlg):
+            seen_v["default_title"] = dlg.title_edit.text()
+            dlg.title_edit.setText("竖向自定义标题")
+            dlg._on_title_edited("竖向自定义标题")
+            dlg.path_edit.setText(out_v)
+            dlg._on_path_edited(out_v)
+            dlg._accept()
+            return dlg.result()
+
+        ChartExportDialog.exec_ = export_v_exec
+        try:
+            CALLS.clear()
+            vp._open_export_dialog()
+        finally:
+            ChartExportDialog.exec_ = orig_e
+        self.assertEqual(seen_v.get("default_title"), "竖向位移变化曲线图")
+        self.assertTrue(os.path.isfile(out_v))
+        self.assertEqual(vp.current_title, "竖向自定义标题")
+        self.assertEqual(vp.data.title, "竖向自定义标题")
+        self.assertEqual(vp.data.y_upper, 10.0)
+        img_v = QImage(out_v)
+        self.assertFalse(img_v.isNull())
+        self.assertEqual((img_v.width(), img_v.height()), (1600, 1000))
 
     def test_split_and_duplicate_import_flow(self):
         """分段提交：先导入第1~2次，再导入第3~4次；再重复提交完整1~4次，期次不累加。"""
@@ -608,6 +762,7 @@ class UIFlowTests(unittest.TestCase):
         # ---------- 工程设置
         def settings_exec(dlg):
             dlg.edits["name"].setText("XXX治理工程（新）")
+            dlg.edits["main_slide_angle"].setText("235")
             dlg.edits["weather"].setText("晴")
             dlg.edits["leader"].setText("张三")
             dlg._accept()
