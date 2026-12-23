@@ -408,36 +408,91 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "无法导入", "文件中没有可导入的监测数据（未找到任何点位数据）。")
             return
 
-        if self.db.has_any_data():
-            ret = QMessageBox.question(
-                self, "覆盖确认",
-                "当前工程已有监测数据，导入表格将覆盖现有全部监测数据及异常标记，是否继续？",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if ret != QMessageBox.Yes:
-                return
+        # 合并导入统计：以表格内实际期次（表头第N次/观测值N）为准，识别与已有期次重复
+        existing_rounds = self.db.observed_rounds()
+        existing_points = set(self.db.points())
+        imp_rounds = set()
+        for mp in (parsed.h or {}).values():
+            imp_rounds.update(int(k) for k in mp)
+        for mp in (parsed.v or {}).values():
+            imp_rounds.update(int(k) for k in mp)
+        dup_rounds = sorted(imp_rounds & existing_rounds)
+        new_rounds = sorted(imp_rounds - existing_rounds)
+        total_after = len(existing_rounds | imp_rounds)
 
-        hc = parsed.h_max_obs if parsed.h is not None else None
-        vc = parsed.v_max_obs if parsed.v is not None else None
-        hp = len(parsed.h or {})
-        vp = len(parsed.v or {})
-        main_n = max([x for x in (hc, vc) if x is not None], default=0)
-        lines = [f"已检测到 {main_n} 次观测。"]
-        if hc is not None:
-            lines.append(f"· 水平位移监测数据：{hc} 次观测，{hp} 个监测点")
-        if vc is not None:
-            lines.append(f"· 竖向位移监测数据：{vc} 次观测，{vp} 个监测点")
+        def _kind_line(label: str, is_h: bool) -> Optional[str]:
+            present = parsed.h is not None if is_h else parsed.v is not None
+            data = parsed.h if is_h else parsed.v
+            mn, mx = parsed.h_span() if is_h else parsed.v_span()
+            if not present or not mx:
+                return None
+            cnt = len({int(k) for mp in (data or {}).values() for k in mp})
+            pts = len(data or {})
+            if mn == 1 and cnt == mx:
+                return f"· {label}：{mx} 次观测，{pts} 个监测点"
+            return f"· {label}：第{mn}～{mx}次（共 {cnt} 期），{pts} 个监测点"
+
+        lines = []
+        if imp_rounds:
+            mn_all, mx_all = min(imp_rounds), max(imp_rounds)
+            if mn_all == 1 and len(imp_rounds) == mx_all:
+                lines.append(f"已检测到 {mx_all} 次观测。")
+            else:
+                lines.append(
+                    f"已检测到第{mn_all}～{mx_all}次观测（共 {len(imp_rounds)} 期）。")
+        else:
+            lines.append("已检测到 0 次观测。")
+        for label, is_h in (("水平位移监测数据", True), ("竖向位移监测数据", False)):
+            ln = _kind_line(label, is_h)
+            if ln:
+                lines.append(ln)
+        if existing_rounds:
+            ex_mn, ex_mx = min(existing_rounds), max(existing_rounds)
+            ex_span = f"（第{ex_mn}～{ex_mx}次）" if len(existing_rounds) > 1 else f"（第{ex_mx}次）"
+            lines.append("")
+            lines.append(f"当前工程已录入 {len(existing_rounds)} 期观测{ex_span}。")
+            parts = []
+            if dup_rounds:
+                parts.append(f"{len(dup_rounds)} 期与已有期次重复（将按本次数据更新，不重复累加）")
+            if new_rounds:
+                parts.append(f"新增 {len(new_rounds)} 期")
+            if parts:
+                lines.append("本次提交：" + "；".join(parts) + f"；导入后工程共 {total_after} 期观测。")
         if parsed.warnings:
             lines.append("")
             lines.extend(parsed.warnings[:4])
         QMessageBox.information(self, "检测到观测次数", "\n".join(lines))
 
-        new_msgs = new_point_messages(parsed)
+        if self.db.has_any_data():
+            parts = []
+            if dup_rounds:
+                parts.append(f"其中 {len(dup_rounds)} 期与已有期次重复，将用本次数据更新（不会重复累加）")
+            if new_rounds:
+                parts.append(f"新增 {len(new_rounds)} 期观测")
+            msg = (
+                f"当前工程已录入 {len(existing_rounds)} 期观测。\n"
+                f"本次表格覆盖 {len(imp_rounds)} 期观测"
+                + (f"（第{min(imp_rounds)}～{max(imp_rounds)}次）" if imp_rounds else "")
+                + "。"
+                + ("\n" + "；".join(parts) + "。" if parts else "")
+                + f"\n导入完成后工程共 {total_after} 期观测。是否继续导入？"
+            )
+            ret = QMessageBox.question(
+                self, "导入确认", msg,
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            if ret != QMessageBox.Yes:
+                return
+
+        new_msgs = new_point_messages(parsed, existing_points=existing_points)
         if new_msgs:
             QMessageBox.information(
                 self, "发现新增监测点",
                 "\n".join(new_msgs) + "\n\n新增点以其第一次开始监测的观测值作为初始值（起算）。")
 
-        miss = missing_items(parsed)
+        miss = missing_items(
+            parsed,
+            existing_starts={"H": self.engine.h_starts, "V": self.engine.v_starts},
+        )
         policy = self.engine.policy
         if miss:
             dlg = MissingPolicyDialog(self, miss, policy)
@@ -447,14 +502,24 @@ class MainWindow(QMainWindow):
 
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            self.db.replace_all(parsed, policy)
+            summary = self.db.merge_import(parsed, policy)
         except Exception as exc:
             QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, "导入失败", f"写入工程数据库失败：\n{exc}")
             return
         QApplication.restoreOverrideCursor()
+        hc = parsed.h_max_obs if parsed.h is not None else None
+        vc = parsed.v_max_obs if parsed.v is not None else None
+        parts = []
+        if summary["new_rounds"]:
+            parts.append(f"新增 {len(summary['new_rounds'])} 期")
+        if summary["duplicate_rounds"]:
+            parts.append(f"更新 {len(summary['duplicate_rounds'])} 期重复提交")
+        if not parts:
+            parts.append("未变更期次")
         self._after_bulk_change(
-            f"导入完成：水平位移 {hc if hc is not None else 0} 次、竖向位移 {vc if vc is not None else 0} 次观测。",
+            f"导入完成：{'、'.join(parts)}；工程现有 {summary['total_rounds']} 期观测"
+            f"（水平 {hc if hc is not None else 0} 次、竖向 {vc if vc is not None else 0} 次）。",
             switch_to=1)
 
     # ------------------------------------------------------------ settings

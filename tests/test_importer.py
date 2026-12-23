@@ -18,8 +18,12 @@ SAMPLE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))
                       "samples", "示例监测数据.xlsx")
 
 
-def build_xlsx(path, h_points, v_points, h_dates, n_obs=3):
-    """h_points/v_points: {name: {k: value_or_(x,y)}}；h_dates: {k: date 或 '=...' 公式}。"""
+def build_xlsx(path, h_points, v_points, h_dates, n_obs=3, start_round=1):
+    """h_points/v_points: {name: {k: value_or_(x,y)}}；h_dates: {k: date 或 '=...' 公式}。
+
+    start_round 可构造从第 N 次开始的分段提交表格（水平 第N次 / 竖向 观测值N）。
+    """
+    rounds = list(range(start_round, start_round + n_obs))
     wb = openpyxl.Workbook()
     ws_h = wb.active
     ws_h.title = "水平位移监测数据"
@@ -27,10 +31,10 @@ def build_xlsx(path, h_points, v_points, h_dates, n_obs=3):
 
     ws_h.cell(1, 1, "观测时间")
     ws_h.cell(2, 1, "点号")
-    for k in range(1, n_obs + 1):
-        c = 2 * k
-        if k == 1:
-            ws_h.cell(1, c, h_dates[1])
+    for i, k in enumerate(rounds):
+        c = 2 * (i + 1)
+        if i == 0:
+            ws_h.cell(1, c, h_dates.get(k, h_dates.get(1)))
         else:
             prev = c - 2
             ws_h.cell(1, c, f"={ws_h.cell(1, prev).coordinate}+1")
@@ -40,20 +44,24 @@ def build_xlsx(path, h_points, v_points, h_dates, n_obs=3):
     for r, (name, mp) in enumerate(h_points.items(), start=4):
         ws_h.cell(r, 1, name)
         for k, val in mp.items():
+            if k not in rounds:
+                continue
             x, y = val
+            c = 2 * (rounds.index(k) + 1)
             if x is not None:
-                ws_h.cell(r, 2 * k, x)
+                ws_h.cell(r, c, x)
             if y is not None:
-                ws_h.cell(r, 2 * k + 1, y)
+                ws_h.cell(r, c + 1, y)
 
     ws_v.cell(1, 1, "点名")
-    ws_v.cell(1, 2, "初始值")
-    for k in range(2, n_obs + 1):
-        ws_v.cell(1, k + 1, f"观测值{k}")
+    for i, k in enumerate(rounds):
+        ws_v.cell(1, i + 2, "初始值" if k == 1 else f"观测值{k}")
     for r, (name, mp) in enumerate(v_points.items(), start=2):
         ws_v.cell(r, 1, name)
         for k, val in mp.items():
-            ws_v.cell(r, k + 1, val)
+            if k not in rounds:
+                continue
+            ws_v.cell(r, rounds.index(k) + 2, val)
     wb.save(path)
 
 
@@ -132,6 +140,75 @@ class ImporterTests(unittest.TestCase):
         self.assertIn("JC1", texts)
         self.assertIn("P1", texts)
         self.assertIn("点号命名不符合规则", texts)
+
+    def test_parse_split_workbook_starting_at_round_14(self):
+        """分段提交：表头从第14次开始（水平 第14次 / 竖向 观测值14）应按绝对期次解析。"""
+        rounds = [14, 15, 16]
+        h = {
+            "JC1": {14: ("100.0000", "200.0000"), 15: ("100.0020", "200.0010"),
+                    16: ("100.0040", "200.0020")},
+            "JC2": {14: ("100.0000", "200.0000"), 16: ("100.0100", "200.0100")},
+            "JC3": {15: ("100.1000", "200.1000"), 16: ("100.1030", "200.1010")},
+            "JC4": {},
+        }
+        v = {
+            "JC1": {14: "50.0000", 15: "49.9980", 16: "49.9970"},
+            "JC2": {14: "40.0000", 16: "39.9800"},
+            "JC3": {15: "30.0000", 16: "30.0040"},
+            "JC4": {},
+        }
+        path = self._path("split14.xlsx")
+        build_xlsx(path, h, v, {14: dt.date(2025, 3, 1)}, n_obs=3, start_round=14)
+        p = parse_workbook(path)
+        self.assertEqual(p.issues, [])
+        self.assertEqual(p.warnings, [])
+        self.assertEqual(p.h_span(), (14, 16))
+        self.assertEqual(p.v_span(), (14, 16))
+        self.assertEqual(p.h_max_obs, 16)
+        self.assertEqual(p.v_max_obs, 16)
+        self.assertNotIn(13, p.h["JC1"])
+        self.assertEqual(p.h["JC1"][15], (100.002, 200.001))
+        self.assertEqual(p.v["JC1"][15], 49.998)
+        self.assertEqual(p.dates, {14: "2025-03-01", 15: "2025-03-02", 16: "2025-03-03"})
+        self.assertEqual(p.h_present_points, ["JC1", "JC2", "JC3", "JC4"])
+        self.assertEqual(p.v_present_points, ["JC1", "JC2", "JC3", "JC4"])
+        # JC2 第15次缺失、JC4 尚未开始监测（第14～16次整行空白不应误报）
+        miss = missing_items(p)
+        got = {(m.point, tuple(m.obs), tuple(m.types)) for m in miss}
+        self.assertEqual(got, {
+            ("JC2", (15,), ("水平位移", "竖向位移")),
+        })
+        # 新点提示：全量导入（无已有点）时 JC1/JC2 因首个出现在第14次也视为新增；
+        # 已有工程（JC1/JC2 已存在）时只提示 JC3
+        self.assertIn("于第14次检测开始，新增JC1、JC2", new_point_messages(p)[0])
+        self.assertEqual(
+            new_point_messages(p, existing_points={"JC1", "JC2"}),
+            ["于第15次检测开始，新增JC3（水平位移、竖向位移）"],
+        )
+        # 已有旧点 JC4 在本文件覆盖范围内整行空白 → 应提示缺失
+        miss2 = missing_items(p, existing_starts={
+            "H": {"JC1": 1, "JC2": 1, "JC3": 15, "JC4": 1},
+            "V": {"JC1": 1, "JC2": 1, "JC3": 15, "JC4": 1},
+        })
+        got2 = {(m.point, tuple(m.obs), tuple(m.types)) for m in miss2}
+        self.assertIn(("JC4", (14, 15, 16), ("水平位移", "竖向位移")), got2)
+        self.assertIn(("JC2", (15,), ("水平位移", "竖向位移")), got2)
+
+    def test_vertical_header_typo_aligns_by_column_order(self):
+        """竖向表头个别期次笔误/重复时按首列表头起始期次逐列对齐，不影响数据归属。"""
+        path = self._path("vtypo.xlsx")
+        h = {"JC1": {14: ("100", "200"), 15: ("100.002", "200.001"), 16: ("100.004", "200.002")}}
+        v = {"JC1": {14: "50.0000", 15: "49.9980", 16: "49.9970"}}
+        build_xlsx(path, h, v, {14: dt.date(2025, 3, 1)}, n_obs=3, start_round=14)
+        wb = openpyxl.load_workbook(path)
+        ws_v = wb["竖向位移监测数据"]
+        ws_v.cell(1, 3, "观测值14")  # 原本“观测值15”，模拟源表笔误
+        wb.save(path)
+        p = parse_workbook(path)
+        self.assertEqual(p.issues, [])
+        self.assertTrue(any("逐列对齐" in w for w in p.warnings), p.warnings)
+        self.assertEqual(p.v_span(), (14, 16))
+        self.assertEqual(p.v["JC1"][15], 49.998)
 
     def test_sheet_detection(self):
         wb = openpyxl.Workbook()

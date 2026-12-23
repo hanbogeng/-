@@ -4,8 +4,10 @@
 支持模板格式：
   1) “水平位移监测数据”表：第 1 行观测时间，第 2 行观测期次（初始值 / 第2次 / 第3次…），
      第 3 行 X/Y 子表头，第 4 行起每行一个监测点；每个期次占相邻两列（X、Y）。
-  2) “竖向位移监测数据”表：第 1 行表头（点名 / 初始值 / 观测值2 / 观测值3…），
-     第 2 行起每行一个监测点，每个期次占一列。
+     期次表头可从任意第 N 次开始（分段提交，如第14次～第84次），按绝对期次解析。
+  2) “竖向位移监测数据”表：第 1 行表头（点名 / 初始值 / 观测值N…），
+     第 2 行起每行一个监测点，每个期次占一列；期次按首个可识别表头定位起始期次，
+     其后按列顺序逐列对齐（源表个别表头笔误不影响数据归属）。
 
 所有表头按列位置解析（与模板一致），避免模板表头文字误差导致列错位。
 """
@@ -52,6 +54,10 @@ class ParsedWorkbook:
     dates: Dict[int, str] = field(default_factory=dict)  # round -> ISO date
     h_max_obs: int = 0
     v_max_obs: int = 0
+    h_min_obs: int = 0
+    v_min_obs: int = 0
+    h_present_points: List[str] = field(default_factory=list)
+    v_present_points: List[str] = field(default_factory=list)
     issues: List[ImportIssue] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     h_sheet_name: str = ""
@@ -63,6 +69,13 @@ class ParsedWorkbook:
 
     def obs_counts(self) -> Tuple[int, int]:
         return self.h_max_obs, self.v_max_obs
+
+    def h_span(self) -> Tuple[int, int]:
+        """水平位移本文件覆盖的实际观测期次范围 (起始, 结束)，无数据时返回 (0, 0)。"""
+        return (self.h_min_obs, self.h_max_obs) if self.h_max_obs else (0, 0)
+
+    def v_span(self) -> Tuple[int, int]:
+        return (self.v_min_obs, self.v_max_obs) if self.v_max_obs else (0, 0)
 
     def missing_cells(self, kind: str) -> List[Tuple[str, int]]:
         """返回已开始监测但后续缺失的 (点位, 期次) 列表。"""
@@ -79,6 +92,20 @@ class ParsedWorkbook:
                 if k not in mp:
                     out.append((pt, k))
         return out
+
+
+def _round_label(text: Any) -> Optional[int]:
+    """解析期次表头：初始值→1，第N次/观测值N→N；无法识别返回 None。"""
+    s = str(text).strip()
+    if s == "初始值" or s.startswith("初始值"):
+        return 1
+    m = re.fullmatch(r"第\s*(\d+)\s*次", s)
+    if m:
+        return int(m.group(1))
+    m = re.fullmatch(r"观测值\s*(\d+)", s)
+    if m:
+        return int(m.group(1))
+    return None
 
 
 def _is_blank(v: Any) -> bool:
@@ -185,26 +212,25 @@ def parse_horizontal_sheet(ws, ws_cached, parsed: ParsedWorkbook, sheet_label: s
         parsed.issues.append(ImportIssue(sheet_label, "A1", problem="未找到表头“点号”，无法识别水平位移数据表"))
         return
 
-    # 读取观测期次标签，位置为主：第 n 次起始列 = 2n
+    # 读取观测期次标签（初始值 / 第N次），支持从任意期次开始的分段数据表
     labels: Dict[int, int] = {}
     for c in range(2, max_col + 1):
         v = ws.cell(header_row, c).value
         if v is None:
             continue
-        s = str(v).strip()
-        if s == "初始值":
-            labels.setdefault(1, c)
-        else:
-            m = re.fullmatch(r"第\s*(\d+)\s*次", s)
-            if m:
-                labels.setdefault(int(m.group(1)), c)
-    if 1 not in labels:
-        parsed.issues.append(ImportIssue(sheet_label, f"B{header_row}", problem="未找到“初始值”表头"))
+        k = _round_label(v)
+        if k is not None and k not in labels:
+            labels[k] = c
+    if not labels:
+        parsed.issues.append(
+            ImportIssue(sheet_label, f"B{header_row}",
+                        problem="未找到观测期次表头（初始值 / 第N次），无法识别水平位移数据表"))
         return
-    max_obs_header = max(labels) if labels else 0
+    label_items = sorted(labels.items())
+    max_obs_header = label_items[-1][0]
+    min_label_round = label_items[0][0]
     # 每个期次应占相邻两列，检查表头是否被截断
-    for k in sorted(labels):
-        c = labels[k]
+    for k, c in label_items:
         if c + 1 > max_col:
             parsed.issues.append(
                 ImportIssue(sheet_label, f"{get_column_letter(c)}{header_row}", obs=f"第{k}次",
@@ -214,7 +240,7 @@ def parse_horizontal_sheet(ws, ws_cached, parsed: ParsedWorkbook, sheet_label: s
     # 子表头 X/Y 检查（仅提示，按位置取数）
     sub_row = header_row + 1
     if sub_row <= max_row:
-        for k in (1, max_obs_header):
+        for k in sorted({min_label_round, max_obs_header}):
             c = labels.get(k)
             if c and c + 1 <= max_col:
                 xlab = str(ws.cell(sub_row, c).value or "").strip().upper()
@@ -228,14 +254,12 @@ def parse_horizontal_sheet(ws, ws_cached, parsed: ParsedWorkbook, sheet_label: s
     date_resolver = _DateResolver(ws, ws_cached)
     date_row = header_row - 1
     if date_row >= 1:
-        for k in range(1, max_obs_header + 1):
-            c = labels.get(k)
-            if c is None:
-                continue
+        for k, c in label_items:
             d = date_resolver.resolve(date_row, c)
             if d is not None:
                 parsed.dates[k] = d.isoformat()
 
+    present_points: List[str] = []
     max_data_col = max_col
     for r in range(header_row + 2, max_row + 1):
         raw_name = ws.cell(r, 1).value
@@ -243,7 +267,7 @@ def parse_horizontal_sheet(ws, ws_cached, parsed: ParsedWorkbook, sheet_label: s
         if name is None:
             # 无点位名但其他列有值 → 报错
             has_any = False
-            for c in range(2, min(max_data_col, 2 * max_obs_header + 1) + 1):
+            for c in range(2, min(max_data_col, max(c for _, c in label_items) + 1) + 1):
                 if not _is_blank(ws.cell(r, c).value):
                     has_any = True
                     break
@@ -258,15 +282,15 @@ def parse_horizontal_sheet(ws, ws_cached, parsed: ParsedWorkbook, sheet_label: s
                             problem="点号命名不符合规则（应为 JC1、JC2…）")
             )
             continue
-        if name in data:
+        if name in present_points:
             parsed.issues.append(
                 ImportIssue(sheet_label, f"A{r}", point=name, raw=str(raw_name), problem="点号重复")
             )
             continue
+        present_points.append(name)
         mp: Dict[int, Tuple[float, float]] = {}
-        for k in range(1, max_obs_header + 1):
-            c = labels.get(k)
-            if c is None or c + 1 > max_col:
+        for k, c in label_items:
+            if c + 1 > max_col:
                 continue
             cx = ws.cell(r, c).value
             cy = ws.cell(r, c + 1).value
@@ -299,10 +323,10 @@ def parse_horizontal_sheet(ws, ws_cached, parsed: ParsedWorkbook, sheet_label: s
             data[name] = mp
 
     # 检查表头范围之外是否还有数据
-    if max_obs_header > 0:
-        limit = 2 * max_obs_header + 1
+    header_limit = max(c for _, c in label_items) + 1
+    if header_limit < max_col:
         for r in range(header_row + 2, max_row + 1):
-            for c in range(limit + 1, max_col + 1):
+            for c in range(header_limit + 1, max_col + 1):
                 val = ws.cell(r, c).value
                 if not _is_blank(val):
                     parsed.issues.append(
@@ -312,13 +336,22 @@ def parse_horizontal_sheet(ws, ws_cached, parsed: ParsedWorkbook, sheet_label: s
                     )
                     break
 
+    data_rounds = [k for mp in data.values() for k in mp]
     parsed.h = data
-    parsed.h_max_obs = max((max(mp) for mp in data.values() if mp), default=0)
+    parsed.h_min_obs = min(data_rounds) if data_rounds else 0
+    parsed.h_max_obs = max(data_rounds) if data_rounds else 0
+    parsed.h_present_points = present_points
+    # 仅保留实际数据范围内的日期（模板末尾可能带有多余空表头及占位日期）
+    if parsed.h_max_obs:
+        parsed.dates = {k: v for k, v in parsed.dates.items()
+                        if parsed.h_min_obs <= k <= parsed.h_max_obs}
+    else:
+        parsed.dates = {}
     parsed.h_sheet_name = sheet_label
 
 
 def parse_vertical_sheet(ws, parsed: ParsedWorkbook, sheet_label: str):
-    """解析竖向位移监测数据表。"""
+    """解析竖向位移监测数据表（支持 观测值N / 第N次 / 初始值 表头及分段文件）。"""
     max_row = ws.max_row
     max_col = ws.max_column
     header_row = None
@@ -330,26 +363,58 @@ def parse_vertical_sheet(ws, parsed: ParsedWorkbook, sheet_label: str):
     if header_row is None:
         parsed.issues.append(ImportIssue(sheet_label, "A1", problem="未找到表头“点名”，无法识别竖向位移数据表"))
         return
-    # 表头最后一列
-    last_header_col = 1
+
+    # 竖向表每个期次占一列：以首个可识别表头定位起始期次，其后各非空数据列按列顺序
+    # 依次对应后续期次（源表个别表头可能笔误/重复，按列序对齐可避免整体错位）
+    first_col = None
+    start_round = None
     for c in range(2, max_col + 1):
-        if not _is_blank(ws.cell(header_row, c).value):
-            last_header_col = c
-    if last_header_col < 2:
-        parsed.issues.append(ImportIssue(sheet_label, f"B{header_row}", problem="未找到“初始值”表头"))
+        v = ws.cell(header_row, c).value
+        if v is None or not str(v).strip():
+            continue
+        k = _round_label(v)
+        if k is not None and first_col is None:
+            first_col, start_round = c, k
+            break
+    if first_col is None:
+        parsed.issues.append(
+            ImportIssue(sheet_label, f"B{header_row}",
+                        problem="未找到观测期次表头（初始值 / 观测值N），无法识别竖向位移数据表"))
         return
-    first_label = str(ws.cell(header_row, 2).value or "").strip()
-    if "初始" not in first_label:
-        parsed.warnings.append(f"{sheet_label}：B{header_row} 表头为“{first_label}”，已按初始值列解析")
-    max_obs_header = last_header_col - 1
+
+    # 找到实际存在数据的最后一列，尾部的空模板表头不参与期次映射
+    last_data_col = 1
+    for r in range(header_row + 1, max_row + 1):
+        for c in range(first_col, max_col + 1):
+            if not _is_blank(ws.cell(r, c).value):
+                if c > last_data_col:
+                    last_data_col = c
+    labels: Dict[int, int] = {}
+    mismatches = []
+    if last_data_col >= first_col:
+        for c in range(first_col, last_data_col + 1):
+            k = start_round + (c - first_col)
+            labels[k] = c
+            hv = ws.cell(header_row, c).value
+            if hv is not None and str(hv).strip():
+                parsed_k = _round_label(hv)
+                if parsed_k != k:
+                    mismatches.append((c, str(hv).strip(), k))
+    if mismatches:
+        c0, txt0, exp0 = mismatches[0]
+        parsed.warnings.append(
+            f"{sheet_label}：表头期次与列顺序不一致（如 {get_column_letter(c0)}{header_row} 为“{txt0}”，"
+            f"按列序应为第{exp0}次），已按首列第{start_round}次逐列对齐")
+    label_items = sorted(labels.items())
 
     data: Dict[str, Dict[int, float]] = {}
+    present_points: List[str] = []
     for r in range(header_row + 1, max_row + 1):
         raw_name = ws.cell(r, 1).value
         name = normalize_point_name(raw_name)
         if name is None:
             has_any = False
-            for c in range(2, min(max_col, last_header_col) + 1):
+            for _, c in label_items:
                 if not _is_blank(ws.cell(r, c).value):
                     has_any = True
                     break
@@ -362,14 +427,14 @@ def parse_vertical_sheet(ws, parsed: ParsedWorkbook, sheet_label: str):
                             problem="点号命名不符合规则（应为 JC1、JC2…）")
             )
             continue
-        if name in data:
+        if name in present_points:
             parsed.issues.append(
                 ImportIssue(sheet_label, f"A{r}", point=name, raw=str(raw_name), problem="点号重复")
             )
             continue
+        present_points.append(name)
         mp: Dict[int, float] = {}
-        for k in range(1, max_obs_header + 1):
-            c = k + 1
+        for k, c in label_items:
             val = ws.cell(r, c).value
             if _is_blank(val):
                 continue
@@ -385,8 +450,11 @@ def parse_vertical_sheet(ws, parsed: ParsedWorkbook, sheet_label: str):
         if mp:
             data[name] = mp
 
+    data_rounds = [k for mp in data.values() for k in mp]
     parsed.v = data
-    parsed.v_max_obs = max((max(mp) for mp in data.values() if mp), default=0)
+    parsed.v_min_obs = min(data_rounds) if data_rounds else 0
+    parsed.v_max_obs = max(data_rounds) if data_rounds else 0
+    parsed.v_present_points = present_points
     parsed.v_sheet_name = sheet_label
 
 
@@ -429,15 +497,20 @@ def parse_workbook(path: str) -> ParsedWorkbook:
 # --------------------------------------------------------------------------
 # 结构分析：新增点 / 缺失观测
 # --------------------------------------------------------------------------
-def new_point_messages(parsed: ParsedWorkbook) -> List[str]:
-    """生成“于第X次检测开始，新增JCXX”提示文本（合并水平/竖向相同情形）。"""
+def new_point_messages(parsed: ParsedWorkbook, existing_points=None) -> List[str]:
+    """生成“于第X次检测开始，新增JCXX”提示文本（合并水平/竖向相同情形）。
+
+    existing_points: 工程中已有的点位集合；已有工程后再提交分段数据时，
+    已有旧点不再误报为新增点。
+    """
+    existing = set(existing_points or [])
     groups: Dict[Tuple[int, Tuple[str, ...]], set] = {}
     for kind, data, label in (("H", parsed.h, "水平位移"), ("V", parsed.v, "竖向位移")):
         if not data:
             continue
         starts: Dict[int, List[str]] = {}
         for pt, mp in data.items():
-            if not mp:
+            if not mp or pt in existing:
                 continue
             first = min(mp)
             if first > 1:
@@ -463,18 +536,37 @@ class MissingItem:
         return f"{self.point} 的第{obs_txt}次观测缺失（{'、'.join(self.types)}）"
 
 
-def missing_items(parsed: ParsedWorkbook) -> List[MissingItem]:
-    """聚合水平/竖向的缺失观测，生成提示条目。"""
+def missing_items(parsed: ParsedWorkbook, existing_starts=None) -> List[MissingItem]:
+    """聚合水平/竖向的缺失观测，生成提示条目。
+
+    existing_starts: {"H": {点: 首次观测期次}, "V": {...}}；分段提交时结合工程
+    已有起始期次，避免把“尚未开始监测”误判为缺失，也能发现已有旧点在本次
+    期次范围内的空缺。
+    """
+    existing_starts = existing_starts or {}
     by_point: Dict[str, Dict[str, List[int]]] = {}
     for kind, data, label in (("H", parsed.h, "水平位移"), ("V", parsed.v, "竖向位移")):
-        if not data:
+        if data is None:
             continue
+        min_obs = parsed.h_min_obs if kind == "H" else parsed.v_min_obs
         max_obs = parsed.h_max_obs if kind == "H" else parsed.v_max_obs
-        for pt, mp in data.items():
-            if not mp:
+        if not max_obs:
+            continue
+        present = parsed.h_present_points if kind == "H" else parsed.v_present_points
+        starts = existing_starts.get(kind) or {}
+        names = set(data.keys()) | (set(present) & set(starts.keys()))
+        for pt in names:
+            mp = data.get(pt, {})
+            first_file = min(mp) if mp else None
+            old_first = starts.get(pt)
+            if old_first is not None:
+                first = min(old_first, first_file) if first_file is not None else old_first
+            elif first_file is not None:
+                first = first_file
+            else:
                 continue
-            first = min(mp)
-            miss = [k for k in range(first, max_obs + 1) if k not in mp]
+            start_k = max(first, min_obs)
+            miss = [k for k in range(start_k, max_obs + 1) if k not in mp]
             if miss:
                 by_point.setdefault(pt, {})[label] = miss
     out: List[MissingItem] = []

@@ -152,6 +152,100 @@ class UIFlowTests(unittest.TestCase):
         self.assertEqual(wb.sheetnames, ["水平位移监测报表", "竖向位移监测报表"])
         wb.close()
 
+    def test_split_and_duplicate_import_flow(self):
+        """分段提交：先导入第1~2次，再导入第3~4次；再重复提交完整1~4次，期次不累加。"""
+        h_all = {
+            "JC1": {k: (100 + 0.002 * k, 200 + 0.001 * k) for k in range(1, 5)},
+            "JC2": {k: (110 + 0.003 * k, 210 + 0.002 * k) for k in range(1, 5)},
+            "JC3": {k: (120 + 0.004 * k, 220 + 0.003 * k) for k in (3, 4)},
+        }
+        v_all = {
+            "JC1": {k: 50 - 0.002 * k for k in range(1, 5)},
+            "JC2": {k: 40 - 0.003 * k for k in range(1, 5)},
+            "JC3": {k: 30 - 0.004 * k for k in (3, 4)},
+        }
+        part1 = os.path.join(self.tmp, "part1.xlsx")
+        part2 = os.path.join(self.tmp, "part2.xlsx")
+        full = os.path.join(self.tmp, "full.xlsx")
+        d0 = dt.date(2025, 3, 1)
+        build_xlsx(part1,
+                   {"JC1": h_all["JC1"], "JC2": h_all["JC2"], "JC3": {}},
+                   {"JC1": v_all["JC1"], "JC2": v_all["JC2"], "JC3": {}},
+                   {1: d0}, n_obs=2, start_round=1)
+        build_xlsx(part2,
+                   {"JC1": {k: h_all["JC1"][k] for k in (3, 4)},
+                    "JC2": {k: h_all["JC2"][k] for k in (3, 4)},
+                    "JC3": h_all["JC3"]},
+                   {"JC1": {k: v_all["JC1"][k] for k in (3, 4)},
+                    "JC2": {k: v_all["JC2"][k] for k in (3, 4)},
+                    "JC3": v_all["JC3"]},
+                   {3: dt.date(2025, 3, 3)}, n_obs=2, start_round=3)
+        build_xlsx(full, h_all, v_all, {1: d0}, n_obs=4, start_round=1)
+        win = self.win
+        e = win.engine
+        self.assertEqual(e.stats()["h_rounds"], 0)
+
+        # 第一次：第1~2次
+        CALLS.clear()
+        self._import(part1)
+        c = last_call(lambda x: x[0] == "info" and x[1] == "检测到观测次数")
+        self.assertIsNotNone(c, CALLS)
+        self.assertIn("已检测到 2 次观测", c[2])
+        self.assertIn("水平位移监测数据：2 次观测，2 个监测点", c[2])
+        e = win.engine
+        self.assertEqual((e.stats()["h_rounds"], e.stats()["v_rounds"], e.stats()["points"]),
+                         (2, 2, 2))
+        self.assertEqual((e.h_max_obs, e.v_max_obs), (2, 2))
+        self.assertEqual(win.data_page.h_table.columnCount(), 1 + 2 * 2)
+        self.assertEqual(win.data_page.date_table.rowCount(), 2)
+
+        # 第二次：第3~4次（分段提交），识别为第3次起新增点并追加到已有工程
+        CALLS.clear()
+        self._import(part2)
+        c = last_call(lambda x: x[0] == "info" and x[1] == "检测到观测次数")
+        self.assertIsNotNone(c, CALLS)
+        self.assertIn("已检测到第3～4次观测（共 2 期）", c[2])
+        self.assertIn("当前工程已录入 2 期观测（第1～2次）", c[2])
+        self.assertIn("新增 2 期", c[2])
+        np = last_call(lambda x: x[0] == "info" and x[1] == "发现新增监测点")
+        self.assertIsNotNone(np)
+        self.assertIn("于第3次检测开始，新增JC3（水平位移、竖向位移）", np[2])
+        q = last_call(lambda x: x[0] == "question" and x[1] == "导入确认")
+        self.assertIsNotNone(q)
+        self.assertIn("新增 2 期观测", q[2])
+        self.assertNotIn("覆盖现有全部", q[2])
+        e = win.engine
+        st = e.stats()
+        self.assertEqual((st["h_rounds"], st["v_rounds"], st["points"]), (4, 4, 3))
+        self.assertEqual(e.points, ["JC1", "JC2", "JC3"])
+        self.assertEqual(e.dates.get(3), "2025-03-03")
+        self.assertAlmostEqual(e.h_data["JC3"][3][0], 120.012, places=6)
+        self.assertIn("新增 2 期", win.statusBar().currentMessage())
+        self.assertEqual(win.data_page.h_table.columnCount(), 1 + 2 * 4)
+        self.assertEqual(win.data_page.date_table.rowCount(), 4)
+
+        # 第三次：重复提交完整 1~4 次 —— 识别重复，不叠加为 8 期
+        CALLS.clear()
+        self._import(full)
+        c = last_call(lambda x: x[0] == "info" and x[1] == "检测到观测次数")
+        self.assertIn("当前工程已录入 4 期观测（第1～4次）", c[2])
+        self.assertIn("4 期与已有期次重复", c[2])
+        self.assertIn("导入后工程共 4 期观测", c[2])
+        q = last_call(lambda x: x[0] == "question" and x[1] == "导入确认")
+        self.assertIsNotNone(q)
+        self.assertIn("不会重复累加", q[2])
+        self.assertIn("导入完成后工程共 4 期观测", q[2])
+        e = win.engine
+        st = e.stats()
+        self.assertEqual((st["h_rounds"], st["v_rounds"], st["points"]), (4, 4, 3))
+        self.assertEqual((e.h_max_obs, e.v_max_obs), (4, 4))
+        self.assertEqual(e.h_rounds, [1, 2, 3, 4])
+        self.assertIn("更新 4 期重复提交", win.statusBar().currentMessage())
+        self.assertIn("工程现有 4 期观测", win.statusBar().currentMessage())
+        hcount = win.db.conn.execute("SELECT COUNT(*) FROM h_values").fetchone()[0]
+        vcount = win.db.conn.execute("SELECT COUNT(*) FROM v_values").fetchone()[0]
+        self.assertEqual((hcount, vcount), (10, 10))
+
     def test_full_interaction_flow(self):
         win = self.win
         self.assertEqual(win.overview_page.cards["name"].text(), "测试工程")

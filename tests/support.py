@@ -15,6 +15,10 @@ def make_parsed(h, v, dates, h_max_obs=None, v_max_obs=None) -> ParsedWorkbook:
     p.dates = dict(dates)
     p.h_max_obs = h_max_obs if h_max_obs is not None else max((max(m) for m in h.values() if m), default=0)
     p.v_max_obs = v_max_obs if v_max_obs is not None else max((max(m) for m in v.values() if m), default=0)
+    p.h_min_obs = min((min(m) for m in h.values() if m), default=0)
+    p.v_min_obs = min((min(m) for m in v.values() if m), default=0)
+    p.h_present_points = list(h.keys())
+    p.v_present_points = list(v.keys())
     return p
 
 

@@ -432,3 +432,129 @@ class ProjectDB:
             return True
         row = self.conn.execute("SELECT COUNT(*) AS c FROM v_values").fetchone()
         return bool(row and row["c"])
+
+    def observed_rounds(self) -> set:
+        """返回已有有效观测数据的期次集合（水平或竖向任一有值）。"""
+        out = set()
+        for table in ("h_values", "v_values"):
+            for row in self.conn.execute(f"SELECT DISTINCT round_no FROM {table}"):
+                out.add(int(row["round_no"]))
+        return out
+
+    def merge_import(self, parsed: ParsedWorkbook, policy: Optional[str] = None) -> Dict[str, Any]:
+        """按绝对期次合并导入表格，支持分段提交与重复提交。
+
+        * 以表格表头中的第 N 次（或 观测值N）为准写入对应期次，不重排为第 1 次；
+        * 已有期次重复导入时按 (点位, 期次) 覆盖更新，不累加期次；
+        * 本次表格覆盖范围内的空白单元格视为该期缺失并清除旧值；
+        * 表格范围之外的已有数据、点位及异常标记保持不变。
+        """
+        h = parsed.h or {}
+        v = parsed.v or {}
+        h_labels = list(range(parsed.h_min_obs, parsed.h_max_obs + 1)) if parsed.h_max_obs else []
+        v_labels = list(range(parsed.v_min_obs, parsed.v_max_obs + 1)) if parsed.v_max_obs else []
+        date_map = dict(parsed.dates or {})
+        imported_rounds = set()
+        for mp in h.values():
+            imported_rounds.update(int(k) for k in mp)
+        for mp in v.values():
+            imported_rounds.update(int(k) for k in mp)
+        old_rounds = self.observed_rounds()
+        old_point_names = set(self.points())
+        obs_names = set(h.keys()) | set(v.keys())
+        new_points = sorted(obs_names - old_point_names, key=point_seq)
+        h_label_set, v_label_set = set(h_labels), set(v_labels)
+
+        with self.conn:
+            name_to_id: Dict[str, int] = {}
+            for row in self.conn.execute("SELECT id, name FROM points"):
+                name_to_id[row["name"]] = int(row["id"])
+            for name in sorted(obs_names, key=point_seq):
+                if name not in name_to_id:
+                    cur = self.conn.execute(
+                        "INSERT INTO points(name, seq) VALUES(?, ?)",
+                        (name, point_seq(name)))
+                    name_to_id[name] = int(cur.lastrowid)
+
+            # 期次与日期：已有日期若本次文件未提供则保留
+            for k in sorted(set(h_labels) | set(v_labels) | imported_rounds):
+                if k in date_map:
+                    self.conn.execute(
+                        "INSERT INTO rounds(round_no, obs_date) VALUES(?, ?) "
+                        "ON CONFLICT(round_no) DO UPDATE SET obs_date=excluded.obs_date",
+                        (int(k), date_map[k]))
+                else:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO rounds(round_no, obs_date) VALUES(?, NULL)", (int(k),))
+
+            if parsed.h is not None:
+                present = list(parsed.h_present_points) if parsed.h_present_points else list(h.keys())
+                for pt in present:
+                    pid = name_to_id.get(pt)
+                    if pid is None:
+                        continue
+                    mp = h.get(pt, {})
+                    for k in h_labels:
+                        if k in mp:
+                            x, y = mp[k]
+                            self.conn.execute(
+                                "INSERT INTO h_values(point_id, round_no, x, y) VALUES(?,?,?,?) "
+                                "ON CONFLICT(point_id, round_no) DO UPDATE SET x=excluded.x, y=excluded.y",
+                                (pid, int(k), float(x), float(y)))
+                        else:
+                            self.conn.execute(
+                                "DELETE FROM h_values WHERE point_id=? AND round_no=?",
+                                (pid, int(k)))
+                for pt, mp in h.items():
+                    pid = name_to_id.get(pt)
+                    if pid is None:
+                        continue
+                    for k, (x, y) in mp.items():
+                        if int(k) not in h_label_set:
+                            self.conn.execute(
+                                "INSERT INTO h_values(point_id, round_no, x, y) VALUES(?,?,?,?) "
+                                "ON CONFLICT(point_id, round_no) DO UPDATE SET x=excluded.x, y=excluded.y",
+                                (pid, int(k), float(x), float(y)))
+
+            if parsed.v is not None:
+                present = list(parsed.v_present_points) if parsed.v_present_points else list(v.keys())
+                for pt in present:
+                    pid = name_to_id.get(pt)
+                    if pid is None:
+                        continue
+                    mp = v.get(pt, {})
+                    for k in v_labels:
+                        if k in mp:
+                            self.conn.execute(
+                                "INSERT INTO v_values(point_id, round_no, h) VALUES(?,?,?) "
+                                "ON CONFLICT(point_id, round_no) DO UPDATE SET h=excluded.h",
+                                (pid, int(k), float(mp[k])))
+                        else:
+                            self.conn.execute(
+                                "DELETE FROM v_values WHERE point_id=? AND round_no=?",
+                                (pid, int(k)))
+                for pt, mp in v.items():
+                    pid = name_to_id.get(pt)
+                    if pid is None:
+                        continue
+                    for k, hv in mp.items():
+                        if int(k) not in v_label_set:
+                            self.conn.execute(
+                                "INSERT INTO v_values(point_id, round_no, h) VALUES(?,?,?) "
+                                "ON CONFLICT(point_id, round_no) DO UPDATE SET h=excluded.h",
+                                (pid, int(k), float(hv)))
+
+        if policy in ("carry", "blank"):
+            self.set_meta({"missing_policy": policy})
+        self.touch()
+        after_rounds = self.observed_rounds()
+        return {
+            "imported_rounds": sorted(imported_rounds),
+            "new_rounds": sorted(imported_rounds - old_rounds),
+            "duplicate_rounds": sorted(imported_rounds & old_rounds),
+            "new_points": new_points,
+            "total_rounds": len(after_rounds),
+            "max_round": max(after_rounds) if after_rounds else 0,
+            "h_rounds": sorted({int(k) for mp in h.values() for k in mp}),
+            "v_rounds": sorted({int(k) for mp in v.values() for k in mp}),
+        }
