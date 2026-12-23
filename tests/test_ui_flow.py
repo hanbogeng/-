@@ -25,6 +25,7 @@ from ui.dialogs import (
     ExportDialog,
     MissingPolicyDialog,
     ReportDoneDialog,
+    RoundConflictDialog,
     SettingsDialog,
 )
 from tests.test_importer import build_xlsx
@@ -56,6 +57,11 @@ def last_call(pred):
         if pred(c):
             return c
     return None
+
+
+def _fmt_num(v):
+    s = f"{float(v):.10f}".rstrip("0").rstrip(".")
+    return s if s and s != "-0" else "0"
 
 
 class Ctl:
@@ -224,27 +230,204 @@ class UIFlowTests(unittest.TestCase):
         self.assertEqual(win.data_page.h_table.columnCount(), 1 + 2 * 4)
         self.assertEqual(win.data_page.date_table.rowCount(), 4)
 
-        # 第三次：重复提交完整 1~4 次 —— 识别重复，不叠加为 8 期
+        # 第三次：重复提交完整 1~4 次 —— 数据逐项一致，不叠加为 8 期且不写入
         CALLS.clear()
         self._import(full)
         c = last_call(lambda x: x[0] == "info" and x[1] == "检测到观测次数")
         self.assertIn("当前工程已录入 4 期观测（第1～4次）", c[2])
-        self.assertIn("4 期与已有期次重复", c[2])
+        self.assertIn("4 期与已有期次重复（逐项比对完全一致）", c[2])
         self.assertIn("导入后工程共 4 期观测", c[2])
-        q = last_call(lambda x: x[0] == "question" and x[1] == "导入确认")
-        self.assertIsNotNone(q)
-        self.assertIn("不会重复累加", q[2])
-        self.assertIn("导入完成后工程共 4 期观测", q[2])
+        rep = last_call(lambda x: x[0] == "info" and x[1] == "重复提交检查")
+        self.assertIsNotNone(rep, CALLS)
+        self.assertIn("4 期与已有期次重复提交", rep[2])
+        self.assertIn("不会重复累加", rep[2])
+        self.assertIn("不写入任何数据", rep[2])
+        self.assertIsNone(last_call(lambda x: x[0] == "question" and x[1] == "导入确认"))
         e = win.engine
         st = e.stats()
         self.assertEqual((st["h_rounds"], st["v_rounds"], st["points"]), (4, 4, 3))
         self.assertEqual((e.h_max_obs, e.v_max_obs), (4, 4))
         self.assertEqual(e.h_rounds, [1, 2, 3, 4])
-        self.assertIn("更新 4 期重复提交", win.statusBar().currentMessage())
-        self.assertIn("工程现有 4 期观测", win.statusBar().currentMessage())
+        self.assertIn("不会重复累加", win.statusBar().currentMessage())
         hcount = win.db.conn.execute("SELECT COUNT(*) FROM h_values").fetchone()[0]
         vcount = win.db.conn.execute("SELECT COUNT(*) FROM v_values").fetchone()[0]
         self.assertEqual((hcount, vcount), (10, 10))
+
+    def test_duplicate_conflict_dialog_keep_then_overwrite_ui_flow(self):
+        """重复期次字段不一致：先提示具体期次与字段；选择前不写入；保留/覆盖逐步验证。"""
+        win = self.win
+        h_all = {
+            "JC1": {k: (100 + 0.002 * k, 200 + 0.001 * k) for k in range(1, 5)},
+            "JC2": {k: (110 + 0.003 * k, 210 + 0.002 * k) for k in range(1, 5)},
+            "JC3": {k: (120 + 0.004 * k, 220 + 0.003 * k) for k in (3, 4)},
+        }
+        v_all = {
+            "JC1": {k: 50 - 0.002 * k for k in range(1, 5)},
+            "JC2": {k: 40 - 0.003 * k for k in range(1, 5)},
+            "JC3": {k: 30 - 0.004 * k for k in (3, 4)},
+        }
+        base_file = os.path.join(self.tmp, "base.xlsx")
+        d0 = dt.date(2025, 3, 1)
+        build_xlsx(base_file, h_all, v_all, {1: d0}, n_obs=4, start_round=1)
+        orig_miss = MissingPolicyDialog.exec_
+        MissingPolicyDialog.exec_ = lambda dlg: (setattr(dlg, "policy", "carry"), QDialog.Accepted)[1]
+        try:
+            self._import(base_file)
+            e = win.engine
+            self.assertEqual((e.h_max_obs, e.v_max_obs), (4, 4))
+            win.db.set_mark("H", 2, "JC3", "原有标记")
+            baseline = (win.db.load_h_raw(), win.db.load_v_raw(), win.db.db_dates())
+
+            # 冲突文件：新增第5次；第2次 JC1 X 改动；第4次 JC2 竖向留空（原值待清除）
+            h5 = {pt: {k: h_all[pt][k] for k in h_all[pt]} for pt in h_all}
+            v5 = {pt: {k: v_all[pt][k] for k in v_all[pt]} for pt in v_all}
+            for pt in ("JC1", "JC2"):
+                h5[pt][5] = (h_all[pt][4][0] + 0.01, h_all[pt][4][1] + 0.01)
+                v5[pt][5] = v_all[pt][4] - 0.002
+            h5["JC3"][5] = (h_all["JC3"][4][0] + 0.01, h_all["JC3"][4][1] + 0.01)
+            v5["JC3"][5] = v_all["JC3"][4] - 0.002
+            h5["JC1"][2] = (h_all["JC1"][2][0] + 0.5, h_all["JC1"][2][1])
+            v5["JC2"].pop(4)
+            conflict_file = os.path.join(self.tmp, "conflict5.xlsx")
+            build_xlsx(conflict_file, h5, v5, {1: d0}, n_obs=5, start_round=1)
+
+            seen = {}
+
+            def dialog_exec(dlg):
+                # 用户作出选择前，数据库内容必须与导入前完全一致
+                seen["before_choice"] = (
+                    win.db.load_h_raw(), win.db.load_v_raw(), win.db.db_dates())
+                seen["rounds"] = list(dlg.conflict_rounds)
+                seen["rows"] = list(dlg.detail_rows)
+                seen["choice_before"] = dlg.choice
+                dlg._choose_keep()
+                return dlg.result()
+
+            orig_dlg = RoundConflictDialog.exec_
+            RoundConflictDialog.exec_ = dialog_exec
+            try:
+                CALLS.clear()
+                self._import(conflict_file)
+            finally:
+                RoundConflictDialog.exec_ = orig_dlg
+            self.assertEqual(seen.get("before_choice"), baseline)
+            self.assertEqual(seen.get("rounds"), [2, 4])
+            self.assertIsNone(seen.get("choice_before"))
+            rows = seen.get("rows") or []
+            self.assertIn(("第2次", "水平位移 X", "JC1",
+                           _fmt_num(h_all["JC1"][2][0]), _fmt_num(h_all["JC1"][2][0] + 0.5)), rows)
+            self.assertIn(("第4次", "竖向位移 H", "JC2",
+                           _fmt_num(v_all["JC2"][4]), "（无值）"), rows)
+            det = last_call(lambda x: x[0] == "info" and x[1] == "检测到观测次数")
+            self.assertIn("数据不一致 2 期", det[2])
+            self.assertIsNone(last_call(lambda x: x[0] == "question" and x[1] == "导入确认"))
+            e = win.engine
+            self.assertEqual((e.h_max_obs, e.v_max_obs), (5, 5))
+            # 保留原本数据：第2次、第4次原值不变；新增第5次已导入；标记保留
+            self.assertAlmostEqual(e.h_data["JC1"][2][0], h_all["JC1"][2][0], places=6)
+            self.assertAlmostEqual(e.v_data["JC2"][4], v_all["JC2"][4], places=6)
+            self.assertAlmostEqual(e.h_data["JC1"][5][0], h5["JC1"][5][0], places=6)
+            self.assertAlmostEqual(e.v_data["JC3"][5], v5["JC3"][5], places=6)
+            self.assertEqual(win.db.get_marks(), {("H", 2, "JC3"): "原有标记"})
+            status = win.statusBar().currentMessage()
+            self.assertIn("保留 2 期原本数据", status)
+            self.assertIn("新增 1 期", status)
+
+            # 再次提交同一冲突文件，选择“将最新数据写入覆盖原本数据”
+            # 此时第5次已存在且一致；仅冲突期次2、4被覆盖，标记与其余期次保留
+            state_after_keep = (win.db.load_h_raw(), win.db.load_v_raw(), win.db.db_dates())
+
+            def dialog_overwrite(dlg):
+                seen["before_overwrite"] = (
+                    win.db.load_h_raw(), win.db.load_v_raw(), win.db.db_dates())
+                seen["rounds2"] = list(dlg.conflict_rounds)
+                dlg._choose_overwrite()
+                return dlg.result()
+
+            RoundConflictDialog.exec_ = dialog_overwrite
+            try:
+                CALLS.clear()
+                self._import(conflict_file)
+            finally:
+                RoundConflictDialog.exec_ = orig_dlg
+            self.assertEqual(seen.get("before_overwrite"), state_after_keep)
+            self.assertEqual(seen.get("rounds2"), [2, 4])
+            e = win.engine
+            self.assertAlmostEqual(e.h_data["JC1"][2][0], h_all["JC1"][2][0] + 0.5, places=6)
+            self.assertNotIn(4, e.v_data.get("JC2", {}))
+            self.assertIn(5, e.h_data["JC1"])
+            self.assertEqual(e.dates.get(4), "2025-03-04")
+            self.assertEqual(win.db.get_marks(), {("H", 2, "JC3"): "原有标记"})
+            status = win.statusBar().currentMessage()
+            self.assertIn("按所选覆盖 2 期不一致重复数据", status)
+            self.assertIn("3 期重复提交数据一致（未重复累加）", status)
+        finally:
+            MissingPolicyDialog.exec_ = orig_miss
+
+    def test_identical_duplicates_with_new_rounds_prompts_no_accumulation(self):
+        """重复期次全部一致且另有新增期次：确认提示“不会重复累加”，仅导入新增期次。"""
+        win = self.win
+        h = {"JC1": {k: (100 + 0.001 * k, 200 + 0.001 * k) for k in (1, 2, 3)}}
+        v = {"JC1": {k: 50 - 0.001 * k for k in (1, 2, 3)}}
+        d0 = dt.date(2025, 3, 1)
+        f1 = os.path.join(self.tmp, "n1.xlsx")
+        build_xlsx(f1, h, v, {1: d0}, n_obs=3, start_round=1)
+        self._import(f1)
+        self.assertEqual((win.engine.h_max_obs, win.engine.v_max_obs), (3, 3))
+
+        h2 = {"JC1": dict(h["JC1"])}
+        h2["JC1"][4] = (100.004, 200.004)
+        v2 = {"JC1": dict(v["JC1"])}
+        v2["JC1"][4] = 49.996
+        f2 = os.path.join(self.tmp, "n2.xlsx")
+        build_xlsx(f2, h2, v2, {1: d0}, n_obs=4, start_round=1)
+        CALLS.clear()
+        self._import(f2)
+        q = last_call(lambda x: x[0] == "question" and x[1] == "导入确认")
+        self.assertIsNotNone(q, CALLS)
+        self.assertIn("3 期与已有期次重复，数据逐项比对完全一致，不会重复累加", q[2])
+        self.assertIn("新增 1 期观测", q[2])
+        self.assertIn("导入完成后工程共 4 期观测", q[2])
+        e = win.engine
+        self.assertEqual((e.h_max_obs, e.v_max_obs), (4, 4))
+        self.assertAlmostEqual(e.h_data["JC1"][4][0], 100.004, places=6)
+        self.assertAlmostEqual(e.v_data["JC1"][4], 49.996, places=6)
+        self.assertEqual(win.db.conn.execute("SELECT COUNT(*) FROM h_values").fetchone()[0], 4)
+        status = win.statusBar().currentMessage()
+        self.assertIn("新增 1 期", status)
+        self.assertIn("3 期重复提交数据一致（未重复累加）", status)
+
+    def test_conflict_only_keep_cancels_write_ui(self):
+        """仅有不一致重复期次且选择保留：提示后不写入任何数据。"""
+        win = self.win
+        h = {"JC1": {k: (100 + 0.001 * k, 200 + 0.001 * k) for k in (1, 2, 3)}}
+        v = {"JC1": {k: 50 - 0.001 * k for k in (1, 2, 3)}}
+        d0 = dt.date(2025, 3, 1)
+        f1 = os.path.join(self.tmp, "c1.xlsx")
+        build_xlsx(f1, h, v, {1: d0}, n_obs=3, start_round=1)
+        self._import(f1)
+        baseline = (win.db.load_h_raw(), win.db.load_v_raw(), win.db.db_dates())
+        h2 = {"JC1": dict(h["JC1"])}
+        h2["JC1"][2] = (h["JC1"][2][0] + 1.0, h["JC1"][2][1])
+        f2 = os.path.join(self.tmp, "c2.xlsx")
+        build_xlsx(f2, h2, v, {1: d0}, n_obs=3, start_round=1)
+
+        def dialog_exec(dlg):
+            dlg._choose_keep()
+            return dlg.result()
+
+        orig_dlg = RoundConflictDialog.exec_
+        RoundConflictDialog.exec_ = dialog_exec
+        try:
+            CALLS.clear()
+            self._import(f2)
+        finally:
+            RoundConflictDialog.exec_ = orig_dlg
+        info = last_call(lambda x: x[0] == "info" and x[1] == "已保留原本数据")
+        self.assertIsNotNone(info, CALLS)
+        self.assertIn("未写入或覆盖任何数据", info[2])
+        self.assertEqual((win.db.load_h_raw(), win.db.load_v_raw(), win.db.db_dates()), baseline)
+        self.assertIn("未变更工程数据", win.statusBar().currentMessage())
 
     def test_full_interaction_flow(self):
         win = self.win

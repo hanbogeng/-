@@ -294,6 +294,121 @@ class ErrorListDialog(QDialog):
         layout.addLayout(btns)
 
 
+def _fmt_cmp_value(v: Any) -> str:
+    if v is None or v == "":
+        return "（无值）"
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, (int, float)):
+        fv = float(v)
+        s = str(fv)  # 最短往返表示，避免 3518447.9995 显示成 ...999499999
+        if "e" in s.lower():
+            s = f"{fv:.10f}".rstrip("0").rstrip(".")
+        elif s.endswith(".0"):
+            s = s[:-2]
+        return s if s and s not in ("-0", "-0.0") else "0"
+    return str(v)
+
+
+class RoundConflictDialog(QDialog):
+    """重复提交的期次存在字段差异时，让用户选择保留原本数据或覆盖写入。"""
+
+    def __init__(self, parent, conflicts: List[Dict[str, Any]],
+                 new_round_count: int = 0, identical_count: int = 0):
+        super().__init__(parent)
+        self.setWindowTitle("重复提交数据不一致")
+        self.resize(820, 560)
+        self.setMinimumSize(680, 440)
+        self.choice: Optional[str] = None  # "keep" | "overwrite"
+        self.conflicts = conflicts
+        self.conflict_rounds = [int(c["round"]) for c in conflicts]
+        self.detail_rows: List[Tuple[str, str, str, str, str]] = []
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(10)
+        layout.addWidget(_title("以下重复期次的提交数据与已有数据不一致"))
+
+        rounds_txt = "、".join(f"第{k}次" for k in self.conflict_rounds)
+        intro = (
+            f"检测到 {len(self.conflict_rounds)} 期重复提交且字段内容与已有数据不一致：{rounds_txt}。\n"
+            "请选择处理方式（在您作出选择前，不会写入或覆盖任何数据）："
+        )
+        extras = []
+        if new_round_count:
+            extras.append(f"本次另有 {new_round_count} 期新增观测")
+        if identical_count:
+            extras.append(f"{identical_count} 期重复提交数据逐项比对完全一致（不会重复累加）")
+        if extras:
+            intro += "\n" + "；".join(extras) + "。"
+        lab = QLabel(intro)
+        lab.setWordWrap(True)
+        layout.addWidget(lab)
+
+        for c in conflicts:
+            k = int(c["round"])
+            for d in c.get("diffs", []):
+                kind = d.get("kind")
+                field = str(d.get("field", ""))
+                if kind == "date":
+                    item = "观测日期"
+                elif kind == "h":
+                    item = f"水平位移 {field}"
+                elif kind == "v":
+                    item = "竖向位移 H"
+                else:
+                    item = field
+                point = d.get("point") or "—"
+                self.detail_rows.append((
+                    f"第{k}次", item, point,
+                    _fmt_cmp_value(d.get("old")), _fmt_cmp_value(d.get("new")),
+                ))
+
+        table = QTableWidget(len(self.detail_rows), 5)
+        table.setHorizontalHeaderLabels(["期次", "比对项", "点位", "原有数据", "本次提交数据"])
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.verticalHeader().setVisible(False)
+        table.setAlternatingRowColors(True)
+        for r, row in enumerate(self.detail_rows):
+            for c, val in enumerate(row):
+                item = QTableWidgetItem(val)
+                item.setToolTip(val)
+                table.setItem(r, c, item)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        table.horizontalHeader().setStretchLastSection(True)
+        for c, w in enumerate((88, 130, 84, 190)):
+            table.setColumnWidth(c, w)
+        layout.addWidget(table, 1)
+
+        layout.addWidget(_hint(
+            "保留原本数据：上述不一致期次保持工程原有数据不变，其余新增期次仍正常导入。\n"
+            "将最新数据写入覆盖原本数据：仅用本次表格数据覆盖上述不一致期次，其他数据保持不变。"
+        ))
+
+        btns = QHBoxLayout()
+        cancel = QPushButton("取消导入")
+        cancel.clicked.connect(self.reject)
+        keep = QPushButton("保留原本数据")
+        keep.clicked.connect(self._choose_keep)
+        overwrite = QPushButton("将最新数据写入覆盖原本数据")
+        overwrite.setObjectName("primaryBtn")
+        overwrite.clicked.connect(self._choose_overwrite)
+        btns.addWidget(cancel)
+        btns.addStretch(1)
+        btns.addWidget(keep)
+        btns.addWidget(overwrite)
+        layout.addLayout(btns)
+
+    def _choose_keep(self):
+        self.choice = "keep"
+        self.accept()
+
+    def _choose_overwrite(self):
+        self.choice = "overwrite"
+        self.accept()
+
+
 class MissingPolicyDialog(QDialog):
     def __init__(self, parent, items, current_policy: str = "carry"):
         super().__init__(parent)

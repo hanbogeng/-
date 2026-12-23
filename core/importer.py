@@ -497,13 +497,16 @@ def parse_workbook(path: str) -> ParsedWorkbook:
 # --------------------------------------------------------------------------
 # 结构分析：新增点 / 缺失观测
 # --------------------------------------------------------------------------
-def new_point_messages(parsed: ParsedWorkbook, existing_points=None) -> List[str]:
+def new_point_messages(parsed: ParsedWorkbook, existing_points=None,
+                       skip_rounds=None) -> List[str]:
     """生成“于第X次检测开始，新增JCXX”提示文本（合并水平/竖向相同情形）。
 
     existing_points: 工程中已有的点位集合；已有工程后再提交分段数据时，
     已有旧点不再误报为新增点。
+    skip_rounds: 本次不导入的期次（如选择保留原本数据的不一致重复期次）。
     """
     existing = set(existing_points or [])
+    skip = {int(k) for k in (skip_rounds or ())}
     groups: Dict[Tuple[int, Tuple[str, ...]], set] = {}
     for kind, data, label in (("H", parsed.h, "水平位移"), ("V", parsed.v, "竖向位移")):
         if not data:
@@ -512,7 +515,10 @@ def new_point_messages(parsed: ParsedWorkbook, existing_points=None) -> List[str
         for pt, mp in data.items():
             if not mp or pt in existing:
                 continue
-            first = min(mp)
+            rounds = [int(k) for k in mp if int(k) not in skip]
+            if not rounds:
+                continue
+            first = min(rounds)
             if first > 1:
                 starts.setdefault(first, []).append(pt)
         for k, pts in starts.items():
@@ -536,14 +542,17 @@ class MissingItem:
         return f"{self.point} 的第{obs_txt}次观测缺失（{'、'.join(self.types)}）"
 
 
-def missing_items(parsed: ParsedWorkbook, existing_starts=None) -> List[MissingItem]:
+def missing_items(parsed: ParsedWorkbook, existing_starts=None,
+                  skip_rounds=None) -> List[MissingItem]:
     """聚合水平/竖向的缺失观测，生成提示条目。
 
     existing_starts: {"H": {点: 首次观测期次}, "V": {...}}；分段提交时结合工程
     已有起始期次，避免把“尚未开始监测”误判为缺失，也能发现已有旧点在本次
     期次范围内的空缺。
+    skip_rounds: 本次不导入（保留原本数据）的期次，不参与缺失提示。
     """
     existing_starts = existing_starts or {}
+    skip = {int(k) for k in (skip_rounds or ())}
     by_point: Dict[str, Dict[str, List[int]]] = {}
     for kind, data, label in (("H", parsed.h, "水平位移"), ("V", parsed.v, "竖向位移")):
         if data is None:
@@ -556,7 +565,8 @@ def missing_items(parsed: ParsedWorkbook, existing_starts=None) -> List[MissingI
         starts = existing_starts.get(kind) or {}
         names = set(data.keys()) | (set(present) & set(starts.keys()))
         for pt in names:
-            mp = data.get(pt, {})
+            mp_all = data.get(pt, {})
+            mp = {int(k): v for k, v in mp_all.items() if int(k) not in skip}
             first_file = min(mp) if mp else None
             old_first = starts.get(pt)
             if old_first is not None:
@@ -566,7 +576,9 @@ def missing_items(parsed: ParsedWorkbook, existing_starts=None) -> List[MissingI
             else:
                 continue
             start_k = max(first, min_obs)
-            miss = [k for k in range(start_k, max_obs + 1) if k not in mp]
+            covered = set(mp)
+            covered.update(k for k in skip if start_k <= k <= max_obs)
+            miss = [k for k in range(start_k, max_obs + 1) if k not in covered]
             if miss:
                 by_point.setdefault(pt, {})[label] = miss
     out: List[MissingItem] = []

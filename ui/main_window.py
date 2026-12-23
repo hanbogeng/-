@@ -43,6 +43,7 @@ from ui.dialogs import (
     MissingPolicyDialog,
     NewProjectDialog,
     ReportDoneDialog,
+    RoundConflictDialog,
     SettingsDialog,
 )
 from ui.pages import CalcPage, DataPage, ExportPage, OverviewPage
@@ -408,17 +409,31 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "无法导入", "文件中没有可导入的监测数据（未找到任何点位数据）。")
             return
 
-        # 合并导入统计：以表格内实际期次（表头第N次/观测值N）为准，识别与已有期次重复
-        existing_rounds = self.db.observed_rounds()
+        # 按绝对期次做重复校验：对同期次下日期、水平 X/Y、竖向 H 逐项比对
+        comparison = self.db.inspect_rounds(parsed)
+        existing_rounds = set(comparison["existing_rounds"])
         existing_points = set(self.db.points())
-        imp_rounds = set()
-        for mp in (parsed.h or {}).values():
-            imp_rounds.update(int(k) for k in mp)
-        for mp in (parsed.v or {}).values():
-            imp_rounds.update(int(k) for k in mp)
-        dup_rounds = sorted(imp_rounds & existing_rounds)
-        new_rounds = sorted(imp_rounds - existing_rounds)
+        imp_rounds = set(comparison["imported_rounds"])
+        dup_rounds = list(comparison["duplicate_rounds"])
+        identical_rounds = list(comparison["identical_rounds"])
+        conflict_rounds = list(comparison["conflict_rounds"])
+        new_rounds = list(comparison["new_rounds"])
         total_after = len(existing_rounds | imp_rounds)
+
+        def _rounds_brief(nums) -> str:
+            arr = sorted({int(n) for n in nums})
+            if not arr:
+                return ""
+            spans = []
+            start = prev = arr[0]
+            for n in arr[1:]:
+                if n == prev + 1:
+                    prev = n
+                    continue
+                spans.append((start, prev))
+                start = prev = n
+            spans.append((start, prev))
+            return "、".join(f"第{a}次" if a == b else f"第{a}～{b}次" for a, b in spans)
 
         def _kind_line(label: str, is_h: bool) -> Optional[str]:
             present = parsed.h is not None if is_h else parsed.v is not None
@@ -453,7 +468,15 @@ class MainWindow(QMainWindow):
             lines.append(f"当前工程已录入 {len(existing_rounds)} 期观测{ex_span}。")
             parts = []
             if dup_rounds:
-                parts.append(f"{len(dup_rounds)} 期与已有期次重复（将按本次数据更新，不重复累加）")
+                seg = f"{len(dup_rounds)} 期与已有期次重复"
+                if identical_rounds and conflict_rounds:
+                    seg += (f"（逐项比对完全一致 {len(identical_rounds)} 期，"
+                            f"数据不一致 {len(conflict_rounds)} 期）")
+                elif conflict_rounds:
+                    seg += f"（逐项比对数据不一致 {len(conflict_rounds)} 期）"
+                else:
+                    seg += "（逐项比对完全一致）"
+                parts.append(seg)
             if new_rounds:
                 parts.append(f"新增 {len(new_rounds)} 期")
             if parts:
@@ -463,10 +486,34 @@ class MainWindow(QMainWindow):
             lines.extend(parsed.warnings[:4])
         QMessageBox.information(self, "检测到观测次数", "\n".join(lines))
 
-        if self.db.has_any_data():
+        # 重复期次存在字段差异：先让用户选择；选择前不进行任何写入
+        conflict_action = "keep"
+        if conflict_rounds:
+            dlg = RoundConflictDialog(
+                self, comparison["conflicts"],
+                new_round_count=len(new_rounds),
+                identical_count=len(identical_rounds))
+            if dlg.exec_() != QDialog.Accepted or dlg.choice not in ("keep", "overwrite"):
+                return
+            conflict_action = dlg.choice
+        elif dup_rounds:
+            dup_txt = (
+                f"检测到 {len(dup_rounds)} 期与已有期次重复提交（{_rounds_brief(dup_rounds)}），"
+                "所有数据字段逐项比对完全一致，不会重复累加。"
+            )
+            if not new_rounds:
+                QMessageBox.information(
+                    self, "重复提交检查",
+                    dup_txt + "\n本次不写入任何数据，工程数据保持不变。")
+                self.statusBar().showMessage(
+                    f"{len(dup_rounds)} 期重复提交数据逐项一致，不会重复累加，未写入任何数据。", 6000)
+                return
+
+        if not conflict_rounds and self.db.has_any_data():
             parts = []
             if dup_rounds:
-                parts.append(f"其中 {len(dup_rounds)} 期与已有期次重复，将用本次数据更新（不会重复累加）")
+                parts.append(
+                    f"其中 {len(dup_rounds)} 期与已有期次重复，数据逐项比对完全一致，不会重复累加")
             if new_rounds:
                 parts.append(f"新增 {len(new_rounds)} 期观测")
             msg = (
@@ -483,7 +530,19 @@ class MainWindow(QMainWindow):
             if ret != QMessageBox.Yes:
                 return
 
-        new_msgs = new_point_messages(parsed, existing_points=existing_points)
+        skip_rounds = set(conflict_rounds) if conflict_action == "keep" else set()
+        will_write = len(new_rounds) + (len(conflict_rounds) if conflict_action == "overwrite" else 0)
+        if conflict_rounds and will_write == 0:
+            QMessageBox.information(
+                self, "已保留原本数据",
+                f"已保留 {len(conflict_rounds)} 期不一致重复期次（{_rounds_brief(conflict_rounds)}）的原本数据，"
+                "本次未写入或覆盖任何数据。")
+            self.statusBar().showMessage(
+                f"已保留 {len(conflict_rounds)} 期原本数据，未变更工程数据。", 6000)
+            return
+
+        new_msgs = new_point_messages(parsed, existing_points=existing_points,
+                                      skip_rounds=skip_rounds)
         if new_msgs:
             QMessageBox.information(
                 self, "发现新增监测点",
@@ -492,6 +551,7 @@ class MainWindow(QMainWindow):
         miss = missing_items(
             parsed,
             existing_starts={"H": self.engine.h_starts, "V": self.engine.v_starts},
+            skip_rounds=skip_rounds,
         )
         policy = self.engine.policy
         if miss:
@@ -502,7 +562,7 @@ class MainWindow(QMainWindow):
 
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            summary = self.db.merge_import(parsed, policy)
+            summary = self.db.merge_import(parsed, policy, conflict_action=conflict_action)
         except Exception as exc:
             QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, "导入失败", f"写入工程数据库失败：\n{exc}")
@@ -513,12 +573,16 @@ class MainWindow(QMainWindow):
         parts = []
         if summary["new_rounds"]:
             parts.append(f"新增 {len(summary['new_rounds'])} 期")
-        if summary["duplicate_rounds"]:
-            parts.append(f"更新 {len(summary['duplicate_rounds'])} 期重复提交")
+        if summary["overwritten_rounds"]:
+            parts.append(f"按所选覆盖 {len(summary['overwritten_rounds'])} 期不一致重复数据")
+        if summary["kept_rounds"]:
+            parts.append(f"保留 {len(summary['kept_rounds'])} 期原本数据")
+        if summary["identical_rounds"]:
+            parts.append(f"{len(summary['identical_rounds'])} 期重复提交数据一致（未重复累加）")
         if not parts:
             parts.append("未变更期次")
         self._after_bulk_change(
-            f"导入完成：{'、'.join(parts)}；工程现有 {summary['total_rounds']} 期观测"
+            f"导入完成：{'；'.join(parts)}；工程现有 {summary['total_rounds']} 期观测"
             f"（水平 {hc if hc is not None else 0} 次、竖向 {vc if vc is not None else 0} 次）。",
             switch_to=1)
 
