@@ -195,8 +195,11 @@ class UIFlowTests(unittest.TestCase):
         self.assertIn("未设置主滑方向", hp.data.error)
         self.assertFalse(hp.export_btn.isEnabled())
         self.assertFalse(vp.data.error)
-        self.assertEqual(vp.data.y_upper, 10.0)
-        self.assertEqual(vp.data.y_ticks[-1], 10.0)
+        # 竖向曲线纵轴按数据自适应：上限 > 0 且为 10 的倍数，刻度含 0 与正刻度
+        self.assertGreater(vp.data.y_upper, 0.0)
+        self.assertEqual(vp.data.y_upper % 10.0, 0.0)
+        self.assertIn(0.0, vp.data.y_ticks)
+        self.assertTrue(any(t > 0 for t in vp.data.y_ticks))
         self.assertEqual([s.point for s in vp.data.series], ["JC1", "JC2", "JC3"])
         self.assertEqual(vp.data.start_date, dt.date(2025, 1, 1))
         self.assertEqual(vp.data.x_ticks[0].label, "2025/01/01")
@@ -284,7 +287,7 @@ class UIFlowTests(unittest.TestCase):
         self.assertIn("自定义水平曲线标题", done[2])
         self.assertIn(out_h, done[2])
 
-        # 竖向曲线导出（固定最大值 10）且使用独立自定义图名
+        # 竖向曲线导出（纵轴按数据自适应）且使用独立自定义图名
         out_v = os.path.join(self.tmp, "竖向曲线.jpg")
         seen_v = {}
 
@@ -307,7 +310,10 @@ class UIFlowTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(out_v))
         self.assertEqual(vp.current_title, "竖向自定义标题")
         self.assertEqual(vp.data.title, "竖向自定义标题")
-        self.assertEqual(vp.data.y_upper, 10.0)
+        self.assertGreater(vp.data.y_upper, 0.0)
+        self.assertEqual(vp.data.y_upper % 10.0, 0.0)
+        self.assertIn(0.0, vp.data.y_ticks)
+        self.assertTrue(any(t > 0 for t in vp.data.y_ticks))
         img_v = QImage(out_v)
         self.assertFalse(img_v.isNull())
         self.assertEqual((img_v.width(), img_v.height()), (1600, 1000))

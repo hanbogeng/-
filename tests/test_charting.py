@@ -9,7 +9,6 @@ import unittest
 
 from core.calculator import CalcEngine, project_on_direction
 from core.charting import (
-    Y_LOWER_DEFAULT,
     build_chart_data,
     build_time_ticks,
     compute_y_axis,
@@ -69,10 +68,13 @@ class ChartingTests(unittest.TestCase):
         data = build_chart_data(e, "V", ["JC1", "JC3"])
         self.assertFalse(data.error)
         self.assertEqual([s.point for s in data.series], ["JC1", "JC3"])
-        # 竖向位移曲线图竖轴最大值固定为 10
-        self.assertEqual(data.y_upper, 10.0)
-        self.assertEqual(data.y_ticks[-1], 10.0)
-        self.assertEqual(data.y_lower, -30.0)
+        # 竖向位移曲线图纵轴按数据自适应（上限不固定为 10），刻度含 0 且 0 以上有正刻度
+        self.assertGreater(data.y_upper, 0.0)
+        self.assertGreaterEqual(data.y_upper, 4.0)
+        self.assertIn(0.0, data.y_ticks)
+        self.assertTrue(any(t > 0 for t in data.y_ticks))
+        for v in (data.y_lower, data.y_upper, data.y_step):
+            self.assertAlmostEqual(v / 10.0, round(v / 10.0), places=9)
         for series in data.series:
             for cp in series.points:
                 res = next(r for r in e.v_block(cp.round_no).results
@@ -94,40 +96,95 @@ class ChartingTests(unittest.TestCase):
         self.assertFalse(vdata.error)
         self.assertEqual(len(vdata.series), 1)
 
-    def test_y_axis_lower_is_minus_30_and_adapts_to_max(self):
-        lower, upper, step, ticks = compute_y_axis([0.0, 5.0, 357.0])
-        self.assertEqual(lower, Y_LOWER_DEFAULT)
-        self.assertEqual(lower, -30.0)
-        self.assertEqual(ticks[0], -30.0)
+    @staticmethod
+    def _assert_axis(test, lower, upper, step, ticks):
+        """校验纵轴公共规则：等距、边界为 10 的倍数、包含 0。"""
+        test.assertLess(lower, upper)
+        test.assertEqual(ticks[0], lower)
+        test.assertEqual(ticks[-1], upper)
+        test.assertIn(0.0, ticks)
+        test.assertGreater(step, 0.0)
+        for v in (step, lower, upper):
+            test.assertAlmostEqual(v / 10.0, round(v / 10.0), places=9)
+        test.assertEqual(len(ticks), int(round((upper - lower) / step)) + 1)
+        for a, b in zip(ticks, ticks[1:]):
+            test.assertAlmostEqual(b - a, step, places=9)
+
+    def test_horizontal_y_axis_adapts_to_data(self):
+        # 水平：下限 < 0 且为 10 的倍数，0 以下至少一个负刻度；间隔按幅值自适应
+        lower, upper, step, ticks = compute_y_axis([0.0, 5.0, 357.0], "H")
+        self._assert_axis(self, lower, upper, step, ticks)
+        self.assertLess(lower, 0.0)
+        self.assertTrue(any(t < 0 for t in ticks))
         self.assertGreaterEqual(upper, 357.0)
-        self.assertEqual(ticks[-1], upper)
-        self.assertGreater(step, 0)
-        self.assertEqual(len(ticks), int(round((upper - lower) / step)) + 1)
-        # 每刻度都有数字文字，只写数字不写 mm
+        self.assertEqual(lower, -50.0)
+        self.assertEqual(upper, 400.0)
+        self.assertEqual(step, 50.0)
+        # 每刻度都有数字文字，只写数字不写单位 mm
         for t in ticks:
             txt = tick_text(t, step)
             self.assertNotIn("mm", txt)
             self.assertTrue(re.match(r"^-?\d+(\.\d+)?$", txt), txt)
-        # 小位移也以 -30 为最低值
-        lower2, upper2, step2, ticks2 = compute_y_axis([0.0, 2.0])
-        self.assertEqual(lower2, -30.0)
-        self.assertEqual(ticks2[0], -30.0)
-        self.assertGreaterEqual(upper2, 2.0)
-        # 数据低于 -30 时向下扩展避免截断（仍低于 -30）
-        lower3, upper3, step3, ticks3 = compute_y_axis([-178.9, 1.8])
-        self.assertLess(lower3, -30.0)
-        self.assertLessEqual(lower3, -178.9)
-        self.assertGreaterEqual(upper3, 1.8)
-        self.assertEqual(ticks3[0], lower3)
-        # 竖向固定最大值 10：上界恒为 10，下界仍自 -30 起并在数据更低时向下扩展
-        lo, up, st, tk = compute_y_axis([-178.9, 1.8], fixed_upper=10.0)
-        self.assertEqual(up, 10.0)
-        self.assertEqual(tk[-1], 10.0)
-        self.assertLessEqual(lo, -178.9)
-        self.assertGreater(st, 0)
-        lo2, up2, st2, tk2 = compute_y_axis([0.0, -5.0], fixed_upper=10.0)
-        self.assertEqual((up2, tk2[-1]), (10.0, 10.0))
-        self.assertEqual((lo2, tk2[0]), (-30.0, -30.0))
+        # 小数据幅值：较小间隔 10
+        lo2, up2, st2, tk2 = compute_y_axis([0.0, 2.0], "H")
+        self._assert_axis(self, lo2, up2, st2, tk2)
+        self.assertLess(lo2, 0.0)
+        self.assertTrue(any(t < 0 for t in tk2))
+        self.assertEqual(st2, 10.0)
+        # 数据含较大负值：下限按数据向下扩展
+        lo3, up3, st3, tk3 = compute_y_axis([-178.9, 1.8], "H")
+        self._assert_axis(self, lo3, up3, st3, tk3)
+        self.assertLess(lo3, 0.0)
+        self.assertLessEqual(lo3, -178.9)
+        self.assertGreaterEqual(up3, 1.8)
+        self.assertTrue(any(t < 0 for t in tk3))
+        self.assertEqual((lo3, up3, st3), (-180.0, 30.0, 30.0))
+        # 数据幅值更大时选用更大间隔
+        lo4, up4, st4, tk4 = compute_y_axis([0.0, 2000.0], "H")
+        self._assert_axis(self, lo4, up4, st4, tk4)
+        self.assertGreater(st4, st3)
+        self.assertLess(lo4, 0.0)
+        self.assertTrue(any(t < 0 for t in tk4))
+        # 全非正 / 全 0 / 空数据：仍保留下限 < 0 与负刻度
+        for vals in ([0.0], [-5.0, -2.0], []):
+            lo5, up5, st5, tk5 = compute_y_axis(vals, "H")
+            self._assert_axis(self, lo5, up5, st5, tk5)
+            self.assertLess(lo5, 0.0)
+            self.assertTrue(any(t < 0 for t in tk5))
+
+    def test_vertical_y_axis_adapts_to_data(self):
+        # 竖向：上限 > 0 且为 10 的倍数，0 以上至少一个正刻度；不再固定最大值 10
+        lo, up, st, tk = compute_y_axis([0.0, 2.0, 357.0], "V")
+        self._assert_axis(self, lo, up, st, tk)
+        self.assertGreater(up, 0.0)
+        self.assertTrue(any(t > 0 for t in tk))
+        self.assertGreaterEqual(up, 357.0)
+        self.assertEqual((lo, up, st), (0.0, 400.0, 50.0))
+        # 数据含负值：下限按数据向下扩展，上限仍按数据自适应
+        lo2, up2, st2, tk2 = compute_y_axis([-178.9, 1.8], "V")
+        self._assert_axis(self, lo2, up2, st2, tk2)
+        self.assertGreater(up2, 0.0)
+        self.assertLessEqual(lo2, -178.9)
+        self.assertTrue(any(t > 0 for t in tk2))
+        self.assertEqual((lo2, up2, st2), (-180.0, 30.0, 30.0))
+        # 小位移：间隔最小 10；数据均 <= 0 时上限也扩展以保证正刻度
+        lo3, up3, st3, tk3 = compute_y_axis([-5.0, 0.0], "V")
+        self._assert_axis(self, lo3, up3, st3, tk3)
+        self.assertEqual((lo3, up3, st3), (-10.0, 10.0, 10.0))
+        self.assertTrue(any(t > 0 for t in tk3))
+        # 数据幅值更大时选用更大间隔
+        lo4, up4, st4, tk4 = compute_y_axis([0.0, 2000.0], "V")
+        self._assert_axis(self, lo4, up4, st4, tk4)
+        self.assertGreater(st4, st3)
+        self.assertEqual(lo4, 0.0)
+        self.assertGreaterEqual(up4, 2000.0)
+        # 全部 0 / 空数据仍满足上限 > 0 与正刻度
+        for vals in ([0.0, 0.0], []):
+            lo5, up5, st5, tk5 = compute_y_axis(vals, "V")
+            self._assert_axis(self, lo5, up5, st5, tk5)
+            self.assertGreater(up5, 0.0)
+            self.assertEqual(lo5, 0.0)
+            self.assertTrue(any(t > 0 for t in tk5))
 
     def test_time_ticks_format_and_endpoints(self):
         start = dt.date(2025, 11, 11)

@@ -4,9 +4,10 @@
 数据来源：
   * 水平位移：计算核对中的“换算至主滑方向位移（mm）”（主滑方向未设置时不可绘制）；
   * 竖向位移：计算核对中的“累计位移量（mm）”。
-横轴为观测日期（YYYY/MM/DD），纵轴为位移量（mm）：水平位移曲线按最大位移自适应且
-最低刻度为 -30；竖向位移曲线竖轴最大值固定为 10，最低刻度同样自 -30 起，
-当数据低于 -30 时向下扩展以避免截断曲线。
+横轴为观测日期（YYYY/MM/DD），纵轴为位移量（mm）：纵轴范围与刻度间隔均按绘图数据
+自适应（刻度间隔为 10 的倍数，刻度必含 0）。水平位移曲线下限必须小于 0 且为 10 的
+倍数，0 以下至少保留一个负刻度；竖向位移曲线上限必须大于 0 且为 10 的倍数，
+0 以上至少保留一个正刻度。
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ DEFAULT_TITLES = {
     "H": "水平位移变化曲线图",
     "V": "竖向位移变化曲线图",
 }
-Y_LOWER_DEFAULT = -30.0
+Y_TICK_UNIT = 10.0  # 纵轴刻度间隔与边界均为 10 的倍数
 NO_ANGLE_MESSAGE = (
     "尚未设置主滑方向，无法计算水平位移的换算至主滑方向位移量和平均变化速率。\n"
     "请点击窗口顶部“工程设置”，填写主滑方向角度 α 后查看水平位移变化曲线图。"
@@ -84,9 +85,9 @@ class ChartData:
     start_date: Optional[_dt.date] = None
     end_date: Optional[_dt.date] = None
     total_days: int = 0
-    y_lower: float = Y_LOWER_DEFAULT
-    y_upper: float = 10.0
-    y_step: float = 5.0
+    y_lower: float = -Y_TICK_UNIT
+    y_upper: float = Y_TICK_UNIT
+    y_step: float = Y_TICK_UNIT
     y_ticks: List[float] = field(default_factory=list)
     x_ticks: List[TimeTick] = field(default_factory=list)
     error: str = ""
@@ -140,72 +141,66 @@ def nice_step(raw: float) -> float:
     return m * (10.0 ** exp)
 
 
-def compute_y_axis(values: Sequence[float], min_lower: float = Y_LOWER_DEFAULT,
-                   target_intervals: int = 8,
-                   fixed_upper: Optional[float] = None) -> Tuple[float, float, float, List[float]]:
-    """按绘制的最大位移量自适应纵轴分度。
+def _y_axis_step(max_abs: float, target_intervals: int = 8) -> float:
+    """按最大幅值选择纵轴刻度间隔：始终为 10 的倍数，最小 10，幅值越大间隔越大。"""
+    raw = max(0.0, float(max_abs)) / max(1, int(target_intervals))
+    if raw <= Y_TICK_UNIT:
+        return Y_TICK_UNIT
+    exp = math.floor(math.log10(raw))
+    base = 10.0 ** exp
+    frac = raw / base
+    step = 10.0 * base
+    for m in (1.0, 2.0, 3.0, 5.0, 10.0):
+        if frac <= m + 1e-12:
+            step = m * base
+            break
+    step = max(Y_TICK_UNIT, math.ceil(step / Y_TICK_UNIT) * Y_TICK_UNIT)
+    return float(step)
 
-    * 最低刻度默认从 -30 开始（不以 0 为最低值）；
-    * 若数据低于 -30，则为了完整显示曲线，纵轴向下扩展到包含最小值的整齐刻度；
-    * 最大刻度覆盖最大位移量（同时保证包含 0 参考位置）；
-    * fixed_upper 不为空时（竖向位移曲线图固定最大值 10），上边界固定为该值，
-      下边界仍按 -30 起、在数据更低时向下扩展，刻度等距且最高刻度恰为 fixed_upper。
+
+def compute_y_axis(values: Sequence[float], kind: str = "H",
+                   target_intervals: int = 8) -> Tuple[float, float, float, List[float]]:
+    """按绘图数据自适应纵轴范围与等距刻度。
+
+    * 刻度间隔为 10 的倍数（10、20、30、50、100…），随数据最大幅值自适应：
+      幅值越大间隔越大，幅值越小间隔越小（最小 10）。
+    * 刻度必含 0，且边界与间隔对齐（均为 10 的倍数）。
+    * 水平位移曲线（kind="H"）：下限必须小于 0 且为 10 的倍数，0 以下至少保留
+      一个负刻度；上限按数据最大值向上取整（无正数据时可为 0）。
+    * 竖向位移曲线（kind="V"）：上限必须大于 0 且为 10 的倍数，0 以上至少保留
+      一个正刻度；下限按数据最小值向下取整（无负数据时可为 0）。
     """
     vals = [float(v) for v in values if v is not None and math.isfinite(float(v))]
     data_min = min(vals) if vals else 0.0
     data_max = max(vals) if vals else 0.0
+    max_abs = max(abs(data_min), abs(data_max), 0.0)
+    step = _y_axis_step(max_abs, target_intervals)
 
-    if fixed_upper is not None:
-        upper = float(fixed_upper)
-        if data_min >= min_lower:
-            lower = float(min_lower)
-            span = max(upper - lower, 1e-9)
-            step = nice_step(span / max(1, target_intervals))
-            n = int(math.ceil(span / step - 1e-9))
-        else:
-            needed = upper - data_min
-            step = nice_step(max(needed, 1.0) / max(1, target_intervals))
-            n = int(math.ceil(needed / step - 1e-9))
-            lower = upper - n * step
-        # 若 step 不能整除 span，则调整下边界使最高刻度正好等于 fixed_upper
-        top = upper
-        lower = top - n * step
-        ticks: List[float] = []
-        for i in range(n + 1):
-            v = round(lower + i * step, 10)
-            if abs(v) < 1e-9:
-                v = 0.0
-            ticks.append(v)
-        ticks[-1] = round(top, 10)
-        return round(lower, 10), round(top, 10), step, ticks
-
-    upper_ref = max(0.0, data_max)
-
-    if data_min < min_lower:
-        span = max(upper_ref - data_min, abs(data_min) * 0.25, 1.0)
-        step = nice_step(span / max(1, target_intervals))
-        lower = math.floor(data_min / step) * step
-        # 浮点保护：保证 lower <= data_min 且低于 -30
-        if lower > data_min + 1e-9:
-            lower -= step
-        if lower >= min_lower:
-            lower = math.floor((min_lower - step) / step) * step
+    lower = math.floor(min(data_min, 0.0) / step) * step
+    upper = math.ceil(max(data_max, 0.0) / step) * step
+    if kind == "V":
+        # 竖向曲线：上限必须大于 0（0 以上至少一个正刻度）
+        if upper <= 0:
+            upper = step
     else:
-        lower = float(min_lower)
-        span = max(upper_ref - lower, 1.0)
-        step = nice_step(span / max(1, target_intervals))
+        # 水平曲线：下限必须小于 0（0 以下至少一个负刻度）
+        if lower >= 0:
+            lower = -step
 
-    top = lower + math.ceil((max(upper_ref, data_max) - lower - 1e-9) / step) * step
-    if top <= lower + 1e-9:
-        top = lower + step
-    n = int(round((top - lower) / step))
+    lower = round(float(lower), 10)
+    upper = round(float(upper), 10)
+    n = int(round((upper - lower) / step))
+    zero_index = int(round(-lower / step))
     ticks: List[float] = []
     for i in range(n + 1):
+        if i == zero_index:
+            ticks.append(0.0)
+            continue
         v = round(lower + i * step, 10)
         if abs(v) < 1e-9:
             v = 0.0
         ticks.append(v)
-    return round(lower, 10), round(top, 10), step, ticks
+    return lower, upper, float(step), ticks
 
 
 def _nice_day_step(raw: float) -> int:
@@ -307,9 +302,8 @@ def build_chart_data(engine: CalcEngine, kind: str, selected_points: Iterable[st
     data.end_date = end
     data.total_days = max(0, (end - start).days)
     values = [p.value for p in all_points]
-    # 竖向位移曲线图竖轴最大值固定为 10；水平位移曲线按最大位移自适应
-    lower, upper, step, ticks = compute_y_axis(
-        values, fixed_upper=10.0 if kind == "V" else None)
+    # 纵轴范围与刻度按图表类型及数据幅值自适应
+    lower, upper, step, ticks = compute_y_axis(values, kind=kind)
     data.y_lower = lower
     data.y_upper = upper
     data.y_step = step
