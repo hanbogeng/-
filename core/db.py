@@ -772,3 +772,43 @@ class ProjectDB:
             )
         self.touch()
         return int(cur.lastrowid)
+
+    def update_point_combo(self, combo_id: int, name: str, note: str,
+                           points: List[str]) -> bool:
+        """修改已有组合的名称、备注与包含点位（保持创建顺序不变）。"""
+        row = self.conn.execute("SELECT id FROM point_combos WHERE id=?", (int(combo_id),)).fetchone()
+        if row is None:
+            raise ProjectError("组合不存在或已被删除")
+        name = (name or "").strip()
+        if not name:
+            raise ProjectError("组合名称不能为空")
+        names: List[str] = []
+        seen = set()
+        for p in points or []:
+            s = str(p).strip()
+            if s and s not in seen:
+                seen.add(s)
+                names.append(s)
+        if not names:
+            raise ProjectError("请至少选择一个监测点")
+        names.sort(key=point_seq)
+        dup = self.conn.execute(
+            "SELECT id FROM point_combos WHERE name=? AND id<>?", (name, int(combo_id))
+        ).fetchone()
+        if dup is not None:
+            raise ProjectError(f"已存在同名组合“{name}”，请更换名称")
+        with self.conn:
+            self.conn.execute(
+                "UPDATE point_combos SET name=?, note=?, points=? WHERE id=?",
+                (name, (note or "").strip(), json.dumps(names, ensure_ascii=False), int(combo_id)),
+            )
+        self.touch()
+        return True
+
+    def delete_point_combo(self, combo_id: int) -> bool:
+        """删除一个自定义 JC 点组合。"""
+        with self.conn:
+            cur = self.conn.execute("DELETE FROM point_combos WHERE id=?", (int(combo_id),))
+        if cur.rowcount:
+            self.touch()
+        return bool(cur.rowcount)

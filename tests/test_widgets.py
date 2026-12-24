@@ -9,9 +9,10 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtGui import QFont, QFontMetrics
-from PyQt5.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QTabWidget, QWidget
+from PyQt5.QtWidgets import QApplication, QDialog, QLabel, QMessageBox, QPushButton, QTabWidget, QWidget
 
-from ui.dialogs import ChartExportDialog, PointComboDialog, RoundConflictDialog, SettingsDialog
+from ui.dialogs import ChartExportDialog, PointComboDialog, PointComboManagerDialog, RoundConflictDialog, SettingsDialog
+from core.db import ProjectDB
 from ui.styles import QSS
 from ui.widgets import AppTabBar, ComboMenuItem, MarqueeLabel
 
@@ -309,6 +310,124 @@ class PointComboDialogTests(unittest.TestCase):
                 dlg._accept()
             self.assertTrue(calls)
             self.assertNotEqual(dlg.result(), QDialog.Accepted)
+
+
+class PointComboManagerDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setStyle("Fusion")
+        cls.app.setFont(QFont("Microsoft YaHei UI", 9))
+        cls.app.setStyleSheet(QSS)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="jccombomgr_")
+        self.db = ProjectDB.create(os.path.join(self.tmp, "工程.db"), "管理测试工程")
+        self.points = ["JC1", "JC2", "JC12", "JC21", "JC24"]
+        self.c1 = self.db.add_point_combo("组合（1）", "备注一", ["JC1", "JC12"])
+        self.c2 = self.db.add_point_combo("组合（2）", "", ["JC2", "JC24"])
+
+    def tearDown(self):
+        try:
+            self.db.close()
+        except Exception:
+            pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _dialog(self):
+        return PointComboManagerDialog(None, self.db, self.points)
+
+    def test_tabs_and_manage_rename_renote_recombine(self):
+        dlg = self._dialog()
+        self.assertEqual([dlg.tabs.tabText(i) for i in range(dlg.tabs.count())],
+                         ["管理已有组合", "新增组合"])
+        self.assertEqual(dlg.tabs.currentIndex(), 0)
+        self.assertEqual([dlg.combo_list.item(i).text() for i in range(dlg.combo_list.count())],
+                         ["组合（1）", "组合（2）"])
+        # 默认选中第一个组合并载入其名称/备注/点位
+        self.assertEqual(dlg.combo_list.currentRow(), 0)
+        self.assertEqual(dlg.edit_form.name_edit.text(), "组合（1）")
+        self.assertEqual(dlg.edit_form.note_edit.text(), "备注一")
+        self.assertTrue(dlg.edit_form.boxes["JC1"].isChecked())
+        self.assertTrue(dlg.edit_form.boxes["JC12"].isChecked())
+        self.assertFalse(dlg.edit_form.boxes["JC2"].isChecked())
+        changed = []
+        dlg.combosChanged.connect(lambda: changed.append(1))
+        # 重命名、改备注、重新组合点位
+        dlg.edit_form.name_edit.setText("组合（1）改")
+        dlg.edit_form.note_edit.setText("新备注")
+        dlg.edit_form.boxes["JC12"].setChecked(False)
+        dlg.edit_form.boxes["JC24"].setChecked(True)
+        dlg.save_edit()
+        self.assertEqual(len(changed), 1)
+        combos = self.db.list_point_combos()
+        self.assertEqual([c["name"] for c in combos], ["组合（1）改", "组合（2）"])
+        self.assertEqual(combos[0]["note"], "新备注")
+        self.assertEqual(combos[0]["points"], ["JC1", "JC24"])
+        self.assertEqual([dlg.combo_list.item(i).text() for i in range(dlg.combo_list.count())],
+                         ["组合（1）改", "组合（2）"])
+        self.assertIn("组合（1）改", dlg.status_label.text())
+        self.assertTrue(dlg.edit_form.boxes["JC24"].isChecked())
+        self.assertFalse(dlg.edit_form.boxes["JC12"].isChecked())
+
+    def test_add_tab_saves_new_combo_and_validates(self):
+        dlg = self._dialog()
+        dlg.tabs.setCurrentIndex(1)
+        form = dlg.add_form
+        # 名称为空 / 同名 / 未选点均不保存
+        for name, pts in (("  ", ["JC1"]), ("组合（1）", ["JC1"]), ("组合（3）", [])):
+            form.name_edit.setText(name)
+            form._clear_all()
+            for p in pts:
+                form.boxes[p].setChecked(True)
+            calls = []
+            with patch("ui.dialogs.QMessageBox.warning",
+                       side_effect=lambda parent, title, text: calls.append((title, text))):
+                dlg.save_add()
+            self.assertTrue(calls)
+            self.assertNotEqual(dlg.result(), QDialog.Accepted)
+            self.assertEqual(len(self.db.list_point_combos()), 2)
+        form.name_edit.setText("组合（3）")
+        form.note_edit.setText("新增备注")
+        form._clear_all()
+        form.boxes["JC21"].setChecked(True)
+        form.boxes["JC1"].setChecked(True)
+        dlg.save_add()
+        self.assertEqual(dlg.result(), QDialog.Accepted)
+        self.assertIsNotNone(dlg.added_combo_id)
+        combos = self.db.list_point_combos()
+        self.assertEqual([c["name"] for c in combos], ["组合（1）", "组合（2）", "组合（3）"])
+        self.assertEqual(combos[2]["note"], "新增备注")
+        self.assertEqual(combos[2]["points"], ["JC1", "JC21"])
+        self.assertEqual(dlg.combo_list.count(), 3)
+
+    def test_delete_combo_confirm_and_empty_state(self):
+        dlg = self._dialog()
+        changed = []
+        dlg.combosChanged.connect(lambda: changed.append(1))
+        dlg.combo_list.setCurrentRow(1)
+        self.assertEqual(dlg.selected_combo_id, self.c2)
+        with patch("ui.dialogs.QMessageBox.question", return_value=QMessageBox.No):
+            dlg.delete_selected()
+        self.assertEqual(len(self.db.list_point_combos()), 2)
+        self.assertEqual(changed, [])
+        with patch("ui.dialogs.QMessageBox.question", return_value=QMessageBox.Yes):
+            dlg.delete_selected()
+        self.assertEqual(len(changed), 1)
+        self.assertEqual([c["name"] for c in self.db.list_point_combos()], ["组合（1）"])
+        self.assertEqual(dlg.combo_list.count(), 1)
+        self.assertEqual(dlg.combo_list.item(0).text(), "组合（1）")
+        self.assertEqual(dlg.selected_combo_id, self.c1)
+        # 删除最后一个组合后进入空状态，禁用编辑/删除/保存
+        with patch("ui.dialogs.QMessageBox.question", return_value=QMessageBox.Yes):
+            dlg.delete_selected()
+        self.assertEqual(self.db.list_point_combos(), [])
+        self.assertEqual(dlg.combo_list.count(), 0)
+        self.assertIsNone(dlg.selected_combo_id)
+        self.assertFalse(dlg.edit_form.isEnabled())
+        self.assertFalse(dlg.save_edit_btn.isEnabled())
+        self.assertFalse(dlg.delete_btn.isEnabled())
+        self.assertFalse(dlg.empty_label.isHidden())
 
 
 if __name__ == "__main__":

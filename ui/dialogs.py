@@ -7,7 +7,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt5.QtCore import QDate, Qt, QUrl
+from PyQt5.QtCore import QDate, Qt, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -25,12 +25,15 @@ from PyQt5.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QRadioButton,
     QScrollArea,
     QSpinBox,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -38,7 +41,9 @@ from PyQt5.QtWidgets import (
 )
 
 from core.calculator import parse_main_slide_angle
+from core.db import ProjectError
 from core.validators import point_seq, validate_number_cell
+from ui.widgets import AppTabBar
 
 
 def _invalid_filename(name: str) -> str:
@@ -919,27 +924,18 @@ class ChartExportDialog(QDialog):
         self.accept()
 
 
-class PointComboDialog(QDialog):
-    """新建工程专属 JC 点组合：填写名称、备注并勾选监测点。"""
+class PointComboForm(QWidget):
+    """组合编辑表单：名称、备注与监测点勾选（新增弹窗与组合管理弹窗共用）。"""
 
-    def __init__(self, parent, points: List[str], existing_names=None):
+    def __init__(self, parent, points: List[str]):
         super().__init__(parent)
-        self.setWindowTitle("JC点自组合")
-        self.setMinimumSize(540, 470)
         self.points = sorted({str(p).strip() for p in (points or []) if str(p).strip()},
                              key=point_seq)
-        self.existing_names = set(existing_names or [])
-        self.result_name = ""
-        self.result_note = ""
-        self.result_points: List[str] = []
         self.boxes: Dict[str, QCheckBox] = {}
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 18)
-        layout.setSpacing(11)
-        layout.addWidget(_title("JC点自组合"))
-        layout.addWidget(_hint(
-            "组合仅保存在当前工程，重新打开工程后仍保留；水平位移变化曲线与竖向位移变化曲线共用同一套组合。"))
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(9)
 
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -966,7 +962,7 @@ class PointComboDialog(QDialog):
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
-        self.scroll.setMinimumHeight(180)
+        self.scroll.setMinimumHeight(150)
         self.scroll.setFrameShape(QFrame.StyledPanel)
         host = QWidget()
         grid = QGridLayout(host)
@@ -990,18 +986,6 @@ class PointComboDialog(QDialog):
         layout.addWidget(self.count_label)
         self._update_count()
 
-        btns = QHBoxLayout()
-        btns.addStretch(1)
-        cancel = QPushButton("取消")
-        ok = QPushButton("保存组合")
-        ok.setObjectName("primaryBtn")
-        ok.setDefault(True)
-        cancel.clicked.connect(self.reject)
-        ok.clicked.connect(self._accept)
-        btns.addWidget(cancel)
-        btns.addWidget(ok)
-        layout.addLayout(btns)
-
     def selected_points(self) -> List[str]:
         return sorted([pt for pt, cb in self.boxes.items() if cb.isChecked()], key=point_seq)
 
@@ -1022,21 +1006,315 @@ class PointComboDialog(QDialog):
             cb.blockSignals(False)
         self._update_count()
 
-    def _accept(self):
+    def load_values(self, name: str = "", note: str = "", points=None):
+        self.name_edit.setText(name or "")
+        self.note_edit.setText(note or "")
+        wanted = set(points or [])
+        for pt, cb in self.boxes.items():
+            cb.blockSignals(True)
+            cb.setChecked(pt in wanted)
+            cb.blockSignals(False)
+        self._update_count()
+
+    def clear_values(self):
+        self.load_values("", "", [])
+
+    def validate(self, taken_names=None):
+        """校验并返回 (名称, 备注, 点位列表)；不通过时弹窗提示并返回 None。"""
         name = self.name_edit.text().strip()
         if not name:
             QMessageBox.warning(self, "提示", "请输入组合名称。")
-            return
-        if name in self.existing_names:
+            return None
+        if name in set(taken_names or []):
             QMessageBox.warning(self, "提示", f"已存在同名组合“{name}”，请更换组合名称。")
-            return
+            return None
         pts = self.selected_points()
         if not pts:
             QMessageBox.warning(self, "提示", "请至少选择一个监测点。")
+            return None
+        return name, self.note_edit.text().strip(), pts
+
+
+class PointComboDialog(QDialog):
+    """新建工程专属 JC 点组合：填写名称、备注并勾选监测点。"""
+
+    def __init__(self, parent, points: List[str], existing_names=None):
+        super().__init__(parent)
+        self.setWindowTitle("JC点自组合")
+        self.setMinimumSize(540, 500)
+        self.points = sorted({str(p).strip() for p in (points or []) if str(p).strip()},
+                             key=point_seq)
+        self.existing_names = set(existing_names or [])
+        self.result_name = ""
+        self.result_note = ""
+        self.result_points: List[str] = []
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(11)
+        layout.addWidget(_title("JC点自组合"))
+        layout.addWidget(_hint(
+            "组合仅保存在当前工程，重新打开工程后仍保留；水平位移变化曲线与竖向位移变化曲线共用同一套组合。"))
+        self.form = PointComboForm(self, self.points)
+        self.name_edit = self.form.name_edit
+        self.note_edit = self.form.note_edit
+        self.boxes = self.form.boxes
+        self.count_label = self.form.count_label
+        self.scroll = self.form.scroll
+        layout.addWidget(self.form, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        cancel = QPushButton("取消")
+        ok = QPushButton("保存组合")
+        ok.setObjectName("primaryBtn")
+        ok.setDefault(True)
+        cancel.clicked.connect(self.reject)
+        ok.clicked.connect(self._accept)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        layout.addLayout(btns)
+
+    def selected_points(self) -> List[str]:
+        return self.form.selected_points()
+
+    def _update_count(self):
+        self.form._update_count()
+
+    def _select_all(self):
+        self.form._select_all()
+
+    def _clear_all(self):
+        self.form._clear_all()
+
+    def _accept(self):
+        res = self.form.validate(self.existing_names)
+        if not res:
             return
-        self.result_name = name
-        self.result_note = self.note_edit.text().strip()
-        self.result_points = pts
+        self.result_name, self.result_note, self.result_points = res
+        self.accept()
+
+
+class PointComboManagerDialog(QDialog):
+    """管理已有组合 / 新增组合（二级页签切换）。"""
+
+    combosChanged = pyqtSignal()
+
+    def __init__(self, parent, db, points: List[str]):
+        super().__init__(parent)
+        self.db = db
+        self.points = sorted({str(p).strip() for p in (points or []) if str(p).strip()},
+                             key=point_seq)
+        self.combos: List[Dict[str, Any]] = []
+        self.selected_combo_id: Optional[int] = None
+        self.added_combo_id: Optional[int] = None
+        self.last_message = ""
+        self.setWindowTitle("JC点自组合")
+        self.setMinimumSize(640, 640)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 16)
+        root.setSpacing(10)
+        root.addWidget(_title("JC点自组合"))
+        root.addWidget(_hint(
+            "组合仅保存在当前工程，重新打开工程后仍保留；水平位移变化曲线与竖向位移变化曲线共用同一套组合。"))
+
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.setTabBar(AppTabBar(self.tabs, pad_h=22, min_w=128, min_h=38))
+        self.tabs.tabBar().setElideMode(Qt.ElideNone)
+        self.tabs.tabBar().setExpanding(False)
+        self.manage_tab = self._build_manage_tab()
+        self.add_tab = self._build_add_tab()
+        self.tabs.addTab(self.manage_tab, "管理已有组合")
+        self.tabs.addTab(self.add_tab, "新增组合")
+        self.tabs.setCurrentIndex(0)
+        root.addWidget(self.tabs, 1)
+        self._reload_combos()
+
+    def _build_manage_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(2, 10, 2, 4)
+        layout.setSpacing(8)
+        layout.addWidget(_hint("选择已有组合后，可重新组合点位、重命名、修改备注或删除。"))
+        self.combo_list = QListWidget()
+        self.combo_list.setFixedHeight(98)
+        self.combo_list.currentRowChanged.connect(self._on_list_selected)
+        layout.addWidget(self.combo_list)
+        self.empty_label = QLabel("尚未创建组合，请切换到“新增组合”创建第一个组合。")
+        self.empty_label.setObjectName("muted")
+        layout.addWidget(self.empty_label)
+        self.edit_form = PointComboForm(self, self.points)
+        layout.addWidget(self.edit_form, 1)
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("muted")
+        layout.addWidget(self.status_label)
+
+        btns = QHBoxLayout()
+        self.delete_btn = QPushButton("删除组合")
+        self.delete_btn.setObjectName("dangerBtn")
+        self.delete_btn.clicked.connect(self.delete_selected)
+        self.save_edit_btn = QPushButton("保存修改")
+        self.save_edit_btn.setObjectName("primaryBtn")
+        self.save_edit_btn.clicked.connect(self.save_edit)
+        self.close_btn = QPushButton("关闭")
+        self.close_btn.clicked.connect(self.reject)
+        btns.addWidget(self.delete_btn)
+        btns.addStretch(1)
+        btns.addWidget(self.save_edit_btn)
+        btns.addWidget(self.close_btn)
+        layout.addLayout(btns)
+        return page
+
+    def _build_add_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(2, 10, 2, 4)
+        layout.setSpacing(8)
+        layout.addWidget(_hint(
+            "填写组合名称、备注并勾选当前工程已导入/检测到的监测点，保存后即加入下拉菜单。"))
+        self.add_form = PointComboForm(self, self.points)
+        layout.addWidget(self.add_form, 1)
+        self.add_status_label = QLabel("")
+        self.add_status_label.setObjectName("muted")
+        layout.addWidget(self.add_status_label)
+
+        btns = QHBoxLayout()
+        self.add_cancel_btn = QPushButton("取消")
+        self.add_cancel_btn.clicked.connect(self.reject)
+        self.save_add_btn = QPushButton("保存组合")
+        self.save_add_btn.setObjectName("primaryBtn")
+        self.save_add_btn.setDefault(True)
+        self.save_add_btn.clicked.connect(self.save_add)
+        btns.addStretch(1)
+        btns.addWidget(self.add_cancel_btn)
+        btns.addWidget(self.save_add_btn)
+        layout.addLayout(btns)
+        return page
+
+    # ------------------------------------------------------------ manage
+    def _find_combo(self, combo_id: Optional[int]) -> Optional[Dict[str, Any]]:
+        if combo_id is None:
+            return None
+        for c in self.combos:
+            if int(c["id"]) == int(combo_id):
+                return c
+        return None
+
+    def _reload_combos(self, select_id: Optional[int] = None):
+        keep = int(select_id) if select_id is not None else self.selected_combo_id
+        try:
+            self.combos = self.db.list_point_combos()
+        except Exception:
+            self.combos = []
+        self.combo_list.blockSignals(True)
+        self.combo_list.clear()
+        row = 0
+        for i, c in enumerate(self.combos):
+            item = QListWidgetItem(c["name"])
+            item.setData(Qt.UserRole, int(c["id"]))
+            tips = []
+            if c.get("note"):
+                tips.append(f"备注：{c['note']}")
+            tips.append("点位：" + ("、".join(c["points"]) if c["points"] else "（无）"))
+            item.setToolTip("\n".join(tips))
+            self.combo_list.addItem(item)
+            if keep is not None and int(c["id"]) == int(keep):
+                row = i
+        if self.combos:
+            self.combo_list.setCurrentRow(row)
+        else:
+            self.combo_list.setCurrentRow(-1)
+        self.combo_list.blockSignals(False)
+        self.empty_label.setVisible(not bool(self.combos))
+        self._on_list_selected()
+
+    def _on_list_selected(self, _row: Optional[int] = None):
+        row = self.combo_list.currentRow()
+        combo = None
+        if row >= 0:
+            item = self.combo_list.item(row)
+            if item is not None:
+                combo = self._find_combo(item.data(Qt.UserRole))
+        if combo is None:
+            self.selected_combo_id = None
+            self.edit_form.clear_values()
+            self.edit_form.setEnabled(False)
+            self.save_edit_btn.setEnabled(False)
+            self.delete_btn.setEnabled(False)
+            return
+        self.selected_combo_id = int(combo["id"])
+        self.edit_form.load_values(combo["name"], combo.get("note", ""), combo["points"])
+        self.edit_form.setEnabled(True)
+        self.save_edit_btn.setEnabled(True)
+        self.delete_btn.setEnabled(True)
+
+    def save_edit(self):
+        if self.selected_combo_id is None:
+            return
+        cid = int(self.selected_combo_id)
+        others = {c["name"] for c in self.combos if int(c["id"]) != cid}
+        res = self.edit_form.validate(others)
+        if not res:
+            return
+        name, note, pts = res
+        try:
+            self.db.update_point_combo(cid, name, note, pts)
+        except ProjectError as exc:
+            QMessageBox.warning(self, "无法保存组合", str(exc))
+            return
+        except Exception as exc:
+            QMessageBox.warning(self, "无法保存组合", f"保存组合失败：\n{exc}")
+            return
+        self.last_message = f"已保存组合修改：{name}"
+        self._reload_combos(select_id=cid)
+        self.status_label.setText(self.last_message)
+        self.combosChanged.emit()
+
+    def delete_selected(self):
+        if self.selected_combo_id is None:
+            return
+        combo = self._find_combo(self.selected_combo_id)
+        if combo is None:
+            return
+        name = combo["name"]
+        ret = QMessageBox.question(
+            self, "删除组合",
+            f"确定删除组合“{name}”吗？\n删除后该组合将从水平/竖向变化曲线下拉菜单中移除，其他工程数据不受影响。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+        cid = int(self.selected_combo_id)
+        try:
+            self.db.delete_point_combo(cid)
+        except Exception as exc:
+            QMessageBox.warning(self, "删除失败", f"删除组合失败：\n{exc}")
+            return
+        self.last_message = f"已删除组合：{name}"
+        self.selected_combo_id = None
+        self._reload_combos()
+        self.status_label.setText(self.last_message)
+        self.combosChanged.emit()
+
+    # --------------------------------------------------------------- add
+    def save_add(self):
+        res = self.add_form.validate({c["name"] for c in self.combos})
+        if not res:
+            return
+        name, note, pts = res
+        try:
+            cid = self.db.add_point_combo(name, note, pts)
+        except ProjectError as exc:
+            QMessageBox.warning(self, "无法保存组合", str(exc))
+            return
+        except Exception as exc:
+            QMessageBox.warning(self, "无法保存组合", f"保存组合失败：\n{exc}")
+            return
+        self.added_combo_id = int(cid)
+        self.last_message = f"已新增组合：{name}（{len(pts)} 个监测点）"
+        self._reload_combos(select_id=cid)
+        self.combosChanged.emit()
         self.accept()
 
 

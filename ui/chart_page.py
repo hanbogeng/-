@@ -44,9 +44,8 @@ from core.charting import (
     points_with_series,
     tick_text,
 )
-from core.db import ProjectError
 from core.validators import point_seq
-from ui.dialogs import ChartExportDialog, PointComboDialog
+from ui.dialogs import ChartExportDialog, PointComboManagerDialog
 from ui.widgets import AppTabBar, ComboMenuItem
 
 FONT_FAMILY = "Microsoft YaHei UI"
@@ -460,12 +459,12 @@ class ChartPanel(QWidget):
         root.addLayout(body, 1)
 
     def set_combos(self, combos: List[Dict], active_id: Optional[int]):
-        """重建“JC点自组合”下拉菜单：首项“开始组合”，其后按创建顺序显示组合名称。"""
+        """重建“JC点自组合”下拉菜单：首项“管理组合”，其后按创建顺序显示组合名称。"""
         self.combos = list(combos or [])
         self.combo_menu.clear()
         self.combo_actions = {}
         self.combo_items = {}
-        start_act = self.combo_menu.addAction("开始组合")
+        start_act = self.combo_menu.addAction("管理组合")
         start_act.triggered.connect(lambda _checked=False: self._start_combo())
         for combo in self.combos:
             cid = int(combo["id"])
@@ -499,7 +498,7 @@ class ChartPanel(QWidget):
     def _start_combo(self):
         self.combo_menu.close()
         if self.page is not None:
-            self.page.open_combo_dialog()
+            self.page.open_combo_manager_dialog()
 
     def _select_combo(self, combo_id: int):
         if self.page is not None:
@@ -711,23 +710,32 @@ class ChartPage(QWidget):
         names.update(self.v_panel._known_points)
         return sorted(names, key=point_seq)
 
-    def open_combo_dialog(self):
-        """点击“开始组合”：打开配置弹窗并保存为本工程专属组合。"""
-        points = self._available_points()
-        dlg = PointComboDialog(self, points, [c["name"] for c in self.combos])
-        if dlg.exec_() != QDialog.Accepted:
-            return
-        try:
-            self.main.db.add_point_combo(dlg.result_name, dlg.result_note, dlg.result_points)
-        except ProjectError as exc:
-            QMessageBox.warning(self, "无法保存组合", str(exc))
-            return
-        except Exception as exc:
-            QMessageBox.warning(self, "无法保存组合", f"保存组合失败：\n{exc}")
-            return
+    def _on_combos_changed(self):
+        """管理弹窗内修改/删除/新增组合后：刷新两边菜单，并按当前组合重新勾选曲线点。"""
         self.reload_combos()
-        self.main.statusBar().showMessage(
-            f"已创建JC点组合“{dlg.result_name}”（{len(dlg.result_points)} 个点），可在下拉菜单中选用。", 8000)
+        if self.active_combo_id is not None:
+            combo = self._combo_by_id(self.active_combo_id)
+            if combo is not None:
+                pts = set(combo["points"])
+                for panel in (self.h_panel, self.v_panel):
+                    panel.select_points(pts)
+            else:
+                self.active_combo_id = None
+        self._update_combo_checks()
+
+    def open_combo_manager_dialog(self):
+        """点击“管理组合”：打开含“管理已有组合 / 新增组合”两个页签的弹窗。"""
+        points = self._available_points()
+        dlg = PointComboManagerDialog(self, self.main.db, points)
+        dlg.combosChanged.connect(self._on_combos_changed)
+        dlg.exec_()
+        self._on_combos_changed()
+        if dlg.last_message:
+            self.main.statusBar().showMessage(dlg.last_message, 8000)
+
+    # 兼容旧调用名称
+    def open_combo_dialog(self):
+        self.open_combo_manager_dialog()
 
     def select_combo(self, combo_id: int):
         """应用组合：取消当前勾选并仅勾选该组合内的点，水平/竖向曲线同步更新。"""

@@ -27,7 +27,7 @@ from ui.dialogs import (
     ErrorListDialog,
     ExportDialog,
     MissingPolicyDialog,
-    PointComboDialog,
+    PointComboManagerDialog,
     ReportDoneDialog,
     RoundConflictDialog,
     SettingsDialog,
@@ -842,15 +842,15 @@ class UIFlowTests(unittest.TestCase):
         self.assertIn(self.win, self.ctl.closed)
 
     def test_point_combos_create_select_switch_persist_and_share(self):
-        """JC点自组合：开始组合弹窗保存、下拉顺序、选择/切换实时更新、H/V 共用与重开保留。"""
+        """JC点自组合：管理组合弹窗新增、下拉顺序、选择/切换实时更新、H/V 共用与重开保留。"""
         win = self.win
         cp = win.chart_page
         hp, vp = cp.h_panel, cp.v_panel
         self.assertEqual(hp.combo_btn.text(), "JC点自组合")
         self.assertEqual(vp.combo_btn.text(), "JC点自组合")
-        # 未创建组合时下拉菜单仅显示“开始组合”
-        self.assertEqual([a.text() for a in hp.combo_menu.actions()], ["开始组合"])
-        self.assertEqual([a.text() for a in vp.combo_menu.actions()], ["开始组合"])
+        # 未创建组合时下拉菜单仅显示“管理组合”
+        self.assertEqual([a.text() for a in hp.combo_menu.actions()], ["管理组合"])
+        self.assertEqual([a.text() for a in vp.combo_menu.actions()], ["管理组合"])
         # 保留原有全选/清空按钮
         self.assertEqual((hp.all_btn.text(), hp.none_btn.text()), ("全选", "清空"))
 
@@ -870,22 +870,23 @@ class UIFlowTests(unittest.TestCase):
 
         def create_combo(name, note, pts):
             def fake_exec(dlg):
-                dlg.name_edit.setText(name)
-                dlg.note_edit.setText(note)
+                dlg.tabs.setCurrentIndex(1)  # 切换到“新增组合”
+                dlg.add_form.name_edit.setText(name)
+                dlg.add_form.note_edit.setText(note)
                 for pt in pts:
-                    dlg.boxes[pt].setChecked(True)
-                dlg._accept()
+                    dlg.add_form.boxes[pt].setChecked(True)
+                dlg.save_add()
                 return dlg.result()
-            orig = PointComboDialog.exec_
-            PointComboDialog.exec_ = fake_exec
+            orig = PointComboManagerDialog.exec_
+            PointComboManagerDialog.exec_ = fake_exec
             try:
-                hp.combo_menu.actions()[0].trigger()  # 点击“开始组合”
+                hp.combo_menu.actions()[0].trigger()  # 点击“管理组合”
             finally:
-                PointComboDialog.exec_ = orig
+                PointComboManagerDialog.exec_ = orig
 
         create_combo("组合（1）", "组合一备注", ["JC1", "JC12", "JC21"])
-        # 创建后两边菜单均按创建顺序显示：“开始组合”之后为各组合名称
-        expected1 = ["开始组合", "组合（1）"]
+        # 创建后两边菜单均按创建顺序显示：“管理组合”之后为各组合名称
+        expected1 = ["管理组合", "组合（1）"]
         self.assertEqual([a.text() for a in hp.combo_menu.actions()], expected1)
         self.assertEqual([a.text() for a in vp.combo_menu.actions()], expected1)
         act1_h = hp.combo_menu.actions()[1]
@@ -896,7 +897,7 @@ class UIFlowTests(unittest.TestCase):
         self.assertEqual(item1_h.label.toolTip(), "组合一备注")
 
         create_combo("组合（2）", "", ["JC2", "JC11", "JC22", "JC24"])
-        expected2 = ["开始组合", "组合（1）", "组合（2）"]
+        expected2 = ["管理组合", "组合（1）", "组合（2）"]
         self.assertEqual([a.text() for a in hp.combo_menu.actions()], expected2)
         self.assertEqual([a.text() for a in vp.combo_menu.actions()], expected2)
         # 菜单重建后重新获取当前菜单项
@@ -958,6 +959,68 @@ class UIFlowTests(unittest.TestCase):
         hp2.combo_menu.actions()[2].trigger()
         self.assertEqual(hp2._checked, combo2_pts)
         self.assertEqual(vp2._checked, combo2_pts)
+
+        # 通过“管理组合”管理已有组合：重命名+重备注+重新组合当前激活组合，曲线实时更新
+        def manage_edit_exec(dlg):
+            dlg.combo_list.setCurrentRow(1)  # 组合（2）
+            dlg.edit_form.name_edit.setText("组合（2）改")
+            dlg.edit_form.note_edit.setText("修改后备注")
+            dlg.edit_form.boxes["JC22"].setChecked(False)
+            dlg.edit_form.boxes["JC21"].setChecked(True)
+            dlg.save_edit()
+            return dlg.result()
+
+        orig_mgr = PointComboManagerDialog.exec_
+        PointComboManagerDialog.exec_ = manage_edit_exec
+        try:
+            hp2.combo_menu.actions()[0].trigger()  # 点击“管理组合”
+        finally:
+            PointComboManagerDialog.exec_ = orig_mgr
+        expected3 = ["管理组合", "组合（1）", "组合（2）改"]
+        self.assertEqual([a.text() for a in hp2.combo_menu.actions()], expected3)
+        self.assertEqual([a.text() for a in vp2.combo_menu.actions()], expected3)
+        self.assertEqual(
+            hp2.combo_items[int(hp2.combo_menu.actions()[2].data())].toolTip(), "修改后备注")
+        new2_pts = {"JC2", "JC11", "JC21", "JC24"}
+        self.assertEqual(cp2.active_combo_id, int(hp2.combo_menu.actions()[2].data()))
+        self.assertEqual(hp2._checked, new2_pts)
+        self.assertEqual(vp2._checked, new2_pts)
+        self.assertEqual([s.point for s in hp2.data.series], ["JC2", "JC11", "JC21", "JC24"])
+        self.assertEqual([s.point for s in vp2.data.series], ["JC2", "JC11", "JC21", "JC24"])
+
+        # 删除非激活组合（1）：其余菜单与当前曲线保持不变
+        def manage_delete_exec(dlg):
+            dlg.combo_list.setCurrentRow(0)  # 组合（1）
+            dlg.delete_selected()
+            return dlg.result()
+
+        PointComboManagerDialog.exec_ = manage_delete_exec
+        try:
+            hp2.combo_menu.actions()[0].trigger()
+        finally:
+            PointComboManagerDialog.exec_ = orig_mgr
+        expected4 = ["管理组合", "组合（2）改"]
+        self.assertEqual([a.text() for a in hp2.combo_menu.actions()], expected4)
+        self.assertEqual([a.text() for a in vp2.combo_menu.actions()], expected4)
+        self.assertEqual(cp2.active_combo_id, int(hp2.combo_menu.actions()[1].data()))
+        self.assertEqual(hp2._checked, new2_pts)
+        self.assertEqual(vp2._checked, new2_pts)
+
+        # 删除当前激活组合（2）改：菜单仅剩“管理组合”，组合状态退出
+        def manage_delete_active_exec(dlg):
+            dlg.combo_list.setCurrentRow(0)
+            dlg.delete_selected()
+            return dlg.result()
+
+        PointComboManagerDialog.exec_ = manage_delete_active_exec
+        try:
+            hp2.combo_menu.actions()[0].trigger()
+        finally:
+            PointComboManagerDialog.exec_ = orig_mgr
+        self.assertEqual([a.text() for a in hp2.combo_menu.actions()], ["管理组合"])
+        self.assertEqual([a.text() for a in vp2.combo_menu.actions()], ["管理组合"])
+        self.assertIsNone(cp2.active_combo_id)
+        self.assertEqual(win2.db.list_point_combos(), [])
 
 
 if __name__ == "__main__":
