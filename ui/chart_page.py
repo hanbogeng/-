@@ -23,6 +23,7 @@ from PyQt5.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -30,6 +31,7 @@ from PyQt5.QtWidgets import (
     QTabWidget,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from core.charting import (
@@ -42,9 +44,10 @@ from core.charting import (
     points_with_series,
     tick_text,
 )
+from core.db import ProjectError
 from core.validators import point_seq
-from ui.dialogs import ChartExportDialog
-from ui.widgets import AppTabBar
+from ui.dialogs import ChartExportDialog, PointComboDialog
+from ui.widgets import AppTabBar, ComboMenuItem
 
 FONT_FAMILY = "Microsoft YaHei UI"
 TITLE_COLOR = "#17365d"
@@ -375,16 +378,20 @@ def render_chart_image(data: ChartData, width: int = 1600, height: int = 1000) -
 
 
 class ChartPanel(QWidget):
-    def __init__(self, main, kind: str):
+    def __init__(self, main, kind: str, page=None):
         super().__init__()
         self.main = main
         self.kind = kind
+        self.page = page
         self.dirty = False
         self.current_title = DEFAULT_TITLES[kind]
         self._known_points: List[str] = []
         self._checked: Optional[set] = None
         self._boxes: Dict[str, QCheckBox] = {}
         self.data: Optional[ChartData] = None
+        self.combos: List[Dict] = []
+        self.combo_actions: Dict[int, QWidgetAction] = {}
+        self.combo_items: Dict[int, ComboMenuItem] = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 10, 0, 0)
@@ -399,6 +406,12 @@ class ChartPanel(QWidget):
         self.none_btn.clicked.connect(self._clear_all)
         bar.addWidget(self.all_btn)
         bar.addWidget(self.none_btn)
+        self.combo_btn = QPushButton("JC点自组合")
+        self.combo_btn.setMinimumWidth(104)
+        self.combo_menu = QMenu(self)
+        self.combo_menu.setToolTipsVisible(True)
+        self.combo_btn.setMenu(self.combo_menu)
+        bar.addWidget(self.combo_btn)
         self.count_label = QLabel("")
         self.count_label.setObjectName("muted")
         bar.addWidget(self.count_label)
@@ -408,6 +421,7 @@ class ChartPanel(QWidget):
         self.export_btn.clicked.connect(self._open_export_dialog)
         bar.addWidget(self.export_btn)
         root.addLayout(bar)
+        self.set_combos([], None)
 
         body = QHBoxLayout()
         body.setSpacing(10)
@@ -444,6 +458,69 @@ class ChartPanel(QWidget):
         rl.addWidget(self.chart, 1)
         body.addWidget(right, 1)
         root.addLayout(body, 1)
+
+    def set_combos(self, combos: List[Dict], active_id: Optional[int]):
+        """重建“JC点自组合”下拉菜单：首项“开始组合”，其后按创建顺序显示组合名称。"""
+        self.combos = list(combos or [])
+        self.combo_menu.clear()
+        self.combo_actions = {}
+        self.combo_items = {}
+        start_act = self.combo_menu.addAction("开始组合")
+        start_act.triggered.connect(lambda _checked=False: self._start_combo())
+        for combo in self.combos:
+            cid = int(combo["id"])
+            name = combo.get("name", "")
+            note = combo.get("note", "")
+            act = QWidgetAction(self.combo_menu)
+            act.setText(name)
+            act.setData(cid)
+            act.setCheckable(True)
+            act.setChecked(cid == active_id)
+            if note:
+                act.setToolTip(note)
+            item = ComboMenuItem(name, tooltip=note, checked=(cid == active_id),
+                                 parent=self.combo_menu)
+            item.label.setToolTip(note)
+            act.setDefaultWidget(item)
+            act.triggered.connect(lambda _checked=False, c=cid: self._select_combo(c))
+            item.clicked.connect(lambda c=cid: self._on_combo_item_clicked(c))
+            self.combo_menu.addAction(act)
+            self.combo_actions[cid] = act
+            self.combo_items[cid] = item
+
+    def update_combo_checks(self, active_id: Optional[int]):
+        for cid, item in self.combo_items.items():
+            checked = int(cid) == active_id
+            item.setChecked(checked)
+            act = self.combo_actions.get(cid)
+            if act is not None:
+                act.setChecked(checked)
+
+    def _start_combo(self):
+        self.combo_menu.close()
+        if self.page is not None:
+            self.page.open_combo_dialog()
+
+    def _select_combo(self, combo_id: int):
+        if self.page is not None:
+            self.page.select_combo(combo_id)
+
+    def _on_combo_item_clicked(self, combo_id: int):
+        act = self.combo_actions.get(int(combo_id))
+        self.combo_menu.close()
+        if act is not None:
+            act.trigger()
+        else:
+            self._select_combo(combo_id)
+
+    def select_points(self, points):
+        """仅勾选指定点位（组合应用）；不触发手动选择通知。"""
+        self._checked = set(points) & set(self._known_points)
+        for pt, cb in self._boxes.items():
+            cb.blockSignals(True)
+            cb.setChecked(pt in self._checked)
+            cb.blockSignals(False)
+        self._update_chart()
 
     def refresh(self, preserve: bool = True):
         e = self.main.engine
@@ -483,6 +560,10 @@ class ChartPanel(QWidget):
             self.box_grid.setColumnStretch(c, 1)
         self.box_grid.setRowStretch(self.box_grid.rowCount() + 1, 1)
 
+    def _notify_manual(self):
+        if self.page is not None:
+            self.page.on_manual_selection_changed()
+
     def _toggle_point(self, name: str, state: int):
         if self._checked is None:
             self._checked = set()
@@ -491,6 +572,7 @@ class ChartPanel(QWidget):
         else:
             self._checked.discard(name)
         self._update_chart()
+        self._notify_manual()
 
     def _select_all(self):
         self._checked = set(self._known_points)
@@ -499,6 +581,7 @@ class ChartPanel(QWidget):
             cb.setChecked(True)
             cb.blockSignals(False)
         self._update_chart()
+        self._notify_manual()
 
     def _clear_all(self):
         self._checked = set()
@@ -507,6 +590,7 @@ class ChartPanel(QWidget):
             cb.setChecked(False)
             cb.blockSignals(False)
         self._update_chart()
+        self._notify_manual()
 
     def _update_chart(self):
         e = self.main.engine
@@ -562,6 +646,8 @@ class ChartPage(QWidget):
         super().__init__()
         self.main = main
         self.dirty = False
+        self.combos: List[Dict] = []
+        self.active_combo_id: Optional[int] = None
         self.setObjectName("pageRoot")
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 16, 24, 14)
@@ -580,13 +666,99 @@ class ChartPage(QWidget):
         self.tabs.setTabBar(AppTabBar(self.tabs, pad_h=28, min_w=170, min_h=40))
         self.tabs.tabBar().setElideMode(Qt.ElideNone)
         self.tabs.tabBar().setExpanding(False)
-        self.h_panel = ChartPanel(main, "H")
-        self.v_panel = ChartPanel(main, "V")
+        self.h_panel = ChartPanel(main, "H", self)
+        self.v_panel = ChartPanel(main, "V", self)
         self.tabs.addTab(self.h_panel, "水平位移变化曲线")
         self.tabs.addTab(self.v_panel, "竖向位移变化曲线")
         root.addWidget(self.tabs, 1)
+        self.reload_combos()
+
+    # ------------------------------------------------------- 自定义 JC 点组合
+    def reload_combos(self):
+        """从工程数据库重新读取组合，并同步刷新水平/竖向两边的下拉菜单。"""
+        try:
+            combos = self.main.db.list_point_combos()
+        except Exception:
+            combos = []
+        self.combos = combos
+        ids = {int(c["id"]) for c in combos}
+        if self.active_combo_id not in ids:
+            self.active_combo_id = None
+        for panel in (self.h_panel, self.v_panel):
+            panel.set_combos(self.combos, self.active_combo_id)
+
+    def _combo_by_id(self, combo_id: Optional[int]) -> Optional[Dict]:
+        if combo_id is None:
+            return None
+        for c in self.combos:
+            if int(c["id"]) == int(combo_id):
+                return c
+        return None
+
+    def _update_combo_checks(self):
+        for panel in (self.h_panel, self.v_panel):
+            panel.update_combo_checks(self.active_combo_id)
+
+    def _available_points(self) -> List[str]:
+        names = set()
+        db = getattr(self.main, "db", None)
+        if db is not None:
+            try:
+                names.update(db.points())
+            except Exception:
+                pass
+        names.update(self.h_panel._known_points)
+        names.update(self.v_panel._known_points)
+        return sorted(names, key=point_seq)
+
+    def open_combo_dialog(self):
+        """点击“开始组合”：打开配置弹窗并保存为本工程专属组合。"""
+        points = self._available_points()
+        dlg = PointComboDialog(self, points, [c["name"] for c in self.combos])
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        try:
+            self.main.db.add_point_combo(dlg.result_name, dlg.result_note, dlg.result_points)
+        except ProjectError as exc:
+            QMessageBox.warning(self, "无法保存组合", str(exc))
+            return
+        except Exception as exc:
+            QMessageBox.warning(self, "无法保存组合", f"保存组合失败：\n{exc}")
+            return
+        self.reload_combos()
+        self.main.statusBar().showMessage(
+            f"已创建JC点组合“{dlg.result_name}”（{len(dlg.result_points)} 个点），可在下拉菜单中选用。", 8000)
+
+    def select_combo(self, combo_id: int):
+        """应用组合：取消当前勾选并仅勾选该组合内的点，水平/竖向曲线同步更新。"""
+        combo = self._combo_by_id(combo_id)
+        if combo is None:
+            return
+        self.active_combo_id = int(combo["id"])
+        pts = set(combo["points"])
+        for panel in (self.h_panel, self.v_panel):
+            panel.select_points(pts)
+        self._update_combo_checks()
+        self.main.statusBar().showMessage(
+            f"已应用JC点组合“{combo['name']}”（{len(pts)} 个监测点）。", 6000)
+
+    def on_manual_selection_changed(self):
+        """手动勾选/全选/清空后退出当前组合的高亮状态。"""
+        if self.active_combo_id is not None:
+            self.active_combo_id = None
+            self._update_combo_checks()
 
     def refresh(self, preserve: bool = True):
+        self.reload_combos()
         self.h_panel.refresh(preserve=preserve)
         self.v_panel.refresh(preserve=preserve)
+        if self.active_combo_id is not None:
+            combo = self._combo_by_id(self.active_combo_id)
+            if combo is not None:
+                pts = set(combo["points"])
+                self.h_panel.select_points(pts)
+                self.v_panel.select_points(pts)
+            else:
+                self.active_combo_id = None
+        self._update_combo_checks()
         self.dirty = False

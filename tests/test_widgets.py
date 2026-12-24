@@ -11,9 +11,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtGui import QFont, QFontMetrics
 from PyQt5.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QTabWidget, QWidget
 
-from ui.dialogs import ChartExportDialog, RoundConflictDialog, SettingsDialog
+from ui.dialogs import ChartExportDialog, PointComboDialog, RoundConflictDialog, SettingsDialog
 from ui.styles import QSS
-from ui.widgets import AppTabBar
+from ui.widgets import AppTabBar, ComboMenuItem, MarqueeLabel
 
 
 class AppTabBarTests(unittest.TestCase):
@@ -216,6 +216,99 @@ class SettingsAngleDialogTests(unittest.TestCase):
             self.assertTrue(calls, bad)
             self.assertNotEqual(dlg.result(), QDialog.Accepted, bad)
             self.assertIn("主滑方向", calls[0][0] + calls[0][1])
+
+
+
+class MarqueeAndComboMenuTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setStyle("Fusion")
+        cls.app.setFont(QFont("Microsoft YaHei UI", 9))
+        cls.app.setStyleSheet(QSS)
+
+    def test_marquee_scrolls_only_when_text_overflows(self):
+        long_text = "这是一个非常非常长的JC点组合名称用于验证滚动播放"
+        label = MarqueeLabel(long_text)
+        label.setFixedSize(80, 24)
+        label.show()
+        self.app.processEvents()
+        self.assertTrue(label.should_scroll)
+        self.assertTrue(label.is_scrolling())
+        before = label.scroll_offset
+        label.advance(7)
+        total = QFontMetrics(label.font()).horizontalAdvance(long_text) + 36.0
+        self.assertAlmostEqual(label.scroll_offset, (before + 7) % total, places=6)
+        self.assertNotEqual(label.scroll_offset, before)
+        label.hide()
+        self.assertFalse(label.is_scrolling())
+        self.assertEqual(label.scroll_offset, 0.0)
+
+        short = MarqueeLabel("组合（1）")
+        short.setFixedSize(240, 24)
+        short.show()
+        self.app.processEvents()
+        self.assertFalse(short.should_scroll)
+        self.assertFalse(short.is_scrolling())
+        short.advance(5)
+        self.assertEqual(short.scroll_offset, 0.0)
+        short.hide()
+
+    def test_combo_menu_item_tooltip_check_and_long_name_scroll(self):
+        long_name = "包含很多监测点的超长名称组合用于测试从右向左滚动播放效果"
+        item = ComboMenuItem(long_name, tooltip="组合备注说明", checked=True)
+        self.assertEqual(item.text(), long_name)
+        self.assertEqual(item.toolTip(), "组合备注说明")
+        self.assertTrue(item.isChecked())
+        self.assertEqual(item.label.toolTip(), "组合备注说明")
+        item.show()
+        self.app.processEvents()
+        self.assertTrue(item.label.should_scroll)
+        self.assertTrue(item.label.is_scrolling())
+        self.assertEqual(item.width(), 248)
+        item.setChecked(False)
+        self.assertFalse(item.isChecked())
+        item.hide()
+
+        clicked = []
+        item.clicked.connect(lambda: clicked.append(1))
+        item.clicked.emit()
+        self.assertEqual(clicked, [1])
+
+
+class PointComboDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setStyle("Fusion")
+        cls.app.setFont(QFont("Microsoft YaHei UI", 9))
+        cls.app.setStyleSheet(QSS)
+
+    def test_accept_saves_name_note_and_selected_points(self):
+        dlg = PointComboDialog(None, ["JC12", "JC2", "JC1"], ["已有组合"])
+        self.assertEqual(list(dlg.boxes.keys()), ["JC1", "JC2", "JC12"])
+        dlg.name_edit.setText("  组合（1）  ")
+        dlg.note_edit.setText(" 第一条备注 ")
+        dlg.boxes["JC1"].setChecked(True)
+        dlg.boxes["JC12"].setChecked(True)
+        dlg._accept()
+        self.assertEqual(dlg.result(), QDialog.Accepted)
+        self.assertEqual(dlg.result_name, "组合（1）")
+        self.assertEqual(dlg.result_note, "第一条备注")
+        self.assertEqual(dlg.result_points, ["JC1", "JC12"])
+
+    def test_invalid_name_duplicate_and_empty_points_rejected(self):
+        for name, checked in (("   ", ["JC1"]), ("已有组合", ["JC1"]), ("新组合", [])):
+            dlg = PointComboDialog(None, ["JC1", "JC2"], ["已有组合"])
+            dlg.name_edit.setText(name)
+            for pt in checked:
+                dlg.boxes[pt].setChecked(True)
+            calls = []
+            with patch("ui.dialogs.QMessageBox.warning",
+                       side_effect=lambda parent, title, text: calls.append((title, text))):
+                dlg._accept()
+            self.assertTrue(calls)
+            self.assertNotEqual(dlg.result(), QDialog.Accepted)
 
 
 if __name__ == "__main__":

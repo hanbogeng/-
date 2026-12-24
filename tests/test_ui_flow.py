@@ -18,6 +18,7 @@ from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
 
 from ui.styles import QSS
 
+from core.calculator import CalcEngine
 from core.db import ProjectDB
 import ui.main_window as mw
 from ui.dialogs import (
@@ -26,6 +27,7 @@ from ui.dialogs import (
     ErrorListDialog,
     ExportDialog,
     MissingPolicyDialog,
+    PointComboDialog,
     ReportDoneDialog,
     RoundConflictDialog,
     SettingsDialog,
@@ -838,6 +840,124 @@ class UIFlowTests(unittest.TestCase):
         # ---------- 关闭窗口回调
         self.win.close()
         self.assertIn(self.win, self.ctl.closed)
+
+    def test_point_combos_create_select_switch_persist_and_share(self):
+        """JC点自组合：开始组合弹窗保存、下拉顺序、选择/切换实时更新、H/V 共用与重开保留。"""
+        win = self.win
+        cp = win.chart_page
+        hp, vp = cp.h_panel, cp.v_panel
+        self.assertEqual(hp.combo_btn.text(), "JC点自组合")
+        self.assertEqual(vp.combo_btn.text(), "JC点自组合")
+        # 未创建组合时下拉菜单仅显示“开始组合”
+        self.assertEqual([a.text() for a in hp.combo_menu.actions()], ["开始组合"])
+        self.assertEqual([a.text() for a in vp.combo_menu.actions()], ["开始组合"])
+        # 保留原有全选/清空按钮
+        self.assertEqual((hp.all_btn.text(), hp.none_btn.text()), ("全选", "清空"))
+
+        names = ["JC1", "JC2", "JC11", "JC12", "JC21", "JC22", "JC24"]
+        h = {name: {1: (100.0 + i, 200.0 + i), 2: (100.0 + i + 0.01, 200.0 + i + 0.02)}
+             for i, name in enumerate(names, start=1)}
+        v = {name: {1: 50.0 + i, 2: 50.0 + i - 0.02}
+             for i, name in enumerate(names, start=1)}
+        f = os.path.join(self.tmp, "combodata.xlsx")
+        build_xlsx(f, h, v, {1: dt.date(2025, 1, 1)}, n_obs=2, start_round=1)
+        self._import(f)
+        win.db.set_meta({"main_slide_angle": "235"})
+        win.engine = CalcEngine(win.db)
+        win._refresh_all_pages()
+        for _ in range(5):
+            self.app.processEvents()
+
+        def create_combo(name, note, pts):
+            def fake_exec(dlg):
+                dlg.name_edit.setText(name)
+                dlg.note_edit.setText(note)
+                for pt in pts:
+                    dlg.boxes[pt].setChecked(True)
+                dlg._accept()
+                return dlg.result()
+            orig = PointComboDialog.exec_
+            PointComboDialog.exec_ = fake_exec
+            try:
+                hp.combo_menu.actions()[0].trigger()  # 点击“开始组合”
+            finally:
+                PointComboDialog.exec_ = orig
+
+        create_combo("组合（1）", "组合一备注", ["JC1", "JC12", "JC21"])
+        # 创建后两边菜单均按创建顺序显示：“开始组合”之后为各组合名称
+        expected1 = ["开始组合", "组合（1）"]
+        self.assertEqual([a.text() for a in hp.combo_menu.actions()], expected1)
+        self.assertEqual([a.text() for a in vp.combo_menu.actions()], expected1)
+        act1_h = hp.combo_menu.actions()[1]
+        self.assertTrue(act1_h.isCheckable())
+        self.assertFalse(act1_h.isChecked())
+        item1_h = hp.combo_items[int(act1_h.data())]
+        self.assertEqual(item1_h.toolTip(), "组合一备注")
+        self.assertEqual(item1_h.label.toolTip(), "组合一备注")
+
+        create_combo("组合（2）", "", ["JC2", "JC11", "JC22", "JC24"])
+        expected2 = ["开始组合", "组合（1）", "组合（2）"]
+        self.assertEqual([a.text() for a in hp.combo_menu.actions()], expected2)
+        self.assertEqual([a.text() for a in vp.combo_menu.actions()], expected2)
+        # 菜单重建后重新获取当前菜单项
+        act1_h = hp.combo_menu.actions()[1]
+        act1_v = vp.combo_menu.actions()[1]
+        act2_h = hp.combo_menu.actions()[2]
+        act2_v = vp.combo_menu.actions()[2]
+        item2_h = hp.combo_items[int(act2_h.data())]
+        self.assertEqual(item2_h.toolTip(), "")
+        self.assertEqual(hp.combo_items[int(act1_h.data())].toolTip(), "组合一备注")
+
+        # 选择组合（1）：取消已有勾选并仅勾选组合内的点，H/V 两边一致实时更新
+        act1_h.trigger()
+        combo1_pts = {"JC1", "JC12", "JC21"}
+        self.assertEqual(cp.active_combo_id, int(act1_h.data()))
+        self.assertEqual(hp._checked, combo1_pts)
+        self.assertEqual(vp._checked, combo1_pts)
+        self.assertEqual([s.point for s in hp.data.series], ["JC1", "JC12", "JC21"])
+        self.assertEqual([s.point for s in vp.data.series], ["JC1", "JC12", "JC21"])
+        for pt in names:
+            self.assertEqual(hp._boxes[pt].isChecked(), pt in combo1_pts)
+            self.assertEqual(vp._boxes[pt].isChecked(), pt in combo1_pts)
+        self.assertTrue(hp.combo_items[int(act1_h.data())].isChecked())
+        self.assertTrue(vp.combo_items[int(act1_h.data())].isChecked())
+        self.assertFalse(hp.combo_items[int(act2_h.data())].isChecked())
+
+        # 从组合（1）切换到组合（2）：自动退出组合（1），仅勾选组合（2）全部点
+        act2_v.trigger()
+        combo2_pts = {"JC2", "JC11", "JC22", "JC24"}
+        self.assertEqual(cp.active_combo_id, int(act2_h.data()))
+        self.assertEqual(hp._checked, combo2_pts)
+        self.assertEqual(vp._checked, combo2_pts)
+        self.assertEqual([s.point for s in hp.data.series], ["JC2", "JC11", "JC22", "JC24"])
+        self.assertEqual([s.point for s in vp.data.series], ["JC2", "JC11", "JC22", "JC24"])
+        self.assertFalse(hp.combo_items[int(act1_h.data())].isChecked())
+        self.assertFalse(vp.combo_items[int(act1_h.data())].isChecked())
+        self.assertTrue(hp.combo_items[int(act2_h.data())].isChecked())
+        self.assertTrue(vp.combo_items[int(act2_h.data())].isChecked())
+
+        # 手动再勾选其他点后退出当前组合高亮/状态
+        hp._boxes["JC1"].setChecked(True)
+        self.assertIsNone(cp.active_combo_id)
+        self.assertIn("JC1", hp._checked)
+        self.assertTrue(hp.combo_items[int(act2_h.data())].isChecked() is False)
+
+        # 关闭后重新打开同一工程：组合随工程保留、顺序与备注一致、两边仍互通
+        win.close()
+        win2 = mw.MainWindow(self.db_path, self.ctl)
+        win2.show()
+        for _ in range(10):
+            self.app.processEvents()
+        self.win = win2
+        cp2 = win2.chart_page
+        hp2, vp2 = cp2.h_panel, cp2.v_panel
+        self.assertEqual([a.text() for a in hp2.combo_menu.actions()], expected2)
+        self.assertEqual([a.text() for a in vp2.combo_menu.actions()], expected2)
+        self.assertEqual(hp2.combo_items[int(hp2.combo_menu.actions()[1].data())].toolTip(), "组合一备注")
+        # 重开后选中组合（2）仍可正常应用
+        hp2.combo_menu.actions()[2].trigger()
+        self.assertEqual(hp2._checked, combo2_pts)
+        self.assertEqual(vp2._checked, combo2_pts)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDateEdit,
     QDialog,
@@ -28,6 +29,7 @@ from PyQt5.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -914,6 +916,127 @@ class ChartExportDialog(QDialog):
                 return
         self.result_title = title
         self.result_path = path
+        self.accept()
+
+
+class PointComboDialog(QDialog):
+    """新建工程专属 JC 点组合：填写名称、备注并勾选监测点。"""
+
+    def __init__(self, parent, points: List[str], existing_names=None):
+        super().__init__(parent)
+        self.setWindowTitle("JC点自组合")
+        self.setMinimumSize(540, 470)
+        self.points = sorted({str(p).strip() for p in (points or []) if str(p).strip()},
+                             key=point_seq)
+        self.existing_names = set(existing_names or [])
+        self.result_name = ""
+        self.result_note = ""
+        self.result_points: List[str] = []
+        self.boxes: Dict[str, QCheckBox] = {}
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(11)
+        layout.addWidget(_title("JC点自组合"))
+        layout.addWidget(_hint(
+            "组合仅保存在当前工程，重新打开工程后仍保留；水平位移变化曲线与竖向位移变化曲线共用同一套组合。"))
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(9)
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("例如：组合（1）")
+        self.note_edit = QLineEdit()
+        self.note_edit.setPlaceholderText("可选：填写组合备注，鼠标悬停组合名称时显示")
+        form.addRow("组合名称：", self.name_edit)
+        form.addRow("备注：", self.note_edit)
+        layout.addLayout(form)
+
+        head = QHBoxLayout()
+        head.addWidget(QLabel("选择该组合包含的监测点："))
+        head.addStretch(1)
+        sel_all = QPushButton("全选")
+        sel_none = QPushButton("清空")
+        sel_all.clicked.connect(self._select_all)
+        sel_none.clicked.connect(self._clear_all)
+        head.addWidget(sel_all)
+        head.addWidget(sel_none)
+        layout.addLayout(head)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setMinimumHeight(180)
+        self.scroll.setFrameShape(QFrame.StyledPanel)
+        host = QWidget()
+        grid = QGridLayout(host)
+        grid.setContentsMargins(10, 8, 10, 8)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(7)
+        cols = 3 if len(self.points) > 4 else 2
+        for i, pt in enumerate(self.points):
+            cb = QCheckBox(pt)
+            cb.stateChanged.connect(lambda _s: self._update_count())
+            grid.addWidget(cb, i // cols, i % cols)
+            self.boxes[pt] = cb
+        for c in range(cols):
+            grid.setColumnStretch(c, 1)
+        grid.setRowStretch(grid.rowCount() + 1, 1)
+        self.scroll.setWidget(host)
+        layout.addWidget(self.scroll, 1)
+
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("muted")
+        layout.addWidget(self.count_label)
+        self._update_count()
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        cancel = QPushButton("取消")
+        ok = QPushButton("保存组合")
+        ok.setObjectName("primaryBtn")
+        ok.setDefault(True)
+        cancel.clicked.connect(self.reject)
+        ok.clicked.connect(self._accept)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        layout.addLayout(btns)
+
+    def selected_points(self) -> List[str]:
+        return sorted([pt for pt, cb in self.boxes.items() if cb.isChecked()], key=point_seq)
+
+    def _update_count(self):
+        self.count_label.setText(f"已选 {len(self.selected_points())} 个监测点")
+
+    def _select_all(self):
+        for cb in self.boxes.values():
+            cb.blockSignals(True)
+            cb.setChecked(True)
+            cb.blockSignals(False)
+        self._update_count()
+
+    def _clear_all(self):
+        for cb in self.boxes.values():
+            cb.blockSignals(True)
+            cb.setChecked(False)
+            cb.blockSignals(False)
+        self._update_count()
+
+    def _accept(self):
+        name = self.name_edit.text().strip()
+        if not name:
+            QMessageBox.warning(self, "提示", "请输入组合名称。")
+            return
+        if name in self.existing_names:
+            QMessageBox.warning(self, "提示", f"已存在同名组合“{name}”，请更换组合名称。")
+            return
+        pts = self.selected_points()
+        if not pts:
+            QMessageBox.warning(self, "提示", "请至少选择一个监测点。")
+            return
+        self.result_name = name
+        self.result_note = self.note_edit.text().strip()
+        self.result_points = pts
         self.accept()
 
 

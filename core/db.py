@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import os
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
@@ -63,6 +64,13 @@ CREATE TABLE IF NOT EXISTS marks (
     note TEXT,
     marked_at TEXT,
     PRIMARY KEY (type, round_no, point)
+);
+CREATE TABLE IF NOT EXISTS point_combos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    note TEXT,
+    points TEXT NOT NULL,
+    created_at TEXT
 );
 """
 
@@ -706,3 +714,61 @@ class ProjectDB:
             "h_rounds": sorted({int(k) for mp in h.values() for k in mp}),
             "v_rounds": sorted({int(k) for mp in v.values() for k in mp}),
         }
+
+    # ------------------------------------------------------------ point combos
+    def list_point_combos(self) -> List[Dict[str, Any]]:
+        """按创建顺序返回本工程自定义 JC 点组合（水平/竖向曲线共用）。"""
+        rows = self.conn.execute(
+            "SELECT id, name, note, points, created_at FROM point_combos ORDER BY id ASC"
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            try:
+                raw_pts = json.loads(row["points"] or "[]")
+            except (TypeError, ValueError):
+                raw_pts = []
+            if not isinstance(raw_pts, list):
+                raw_pts = []
+            names: List[str] = []
+            seen = set()
+            for p in raw_pts:
+                s = str(p).strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    names.append(s)
+            names.sort(key=point_seq)
+            out.append({
+                "id": int(row["id"]),
+                "name": row["name"] or "",
+                "note": row["note"] or "",
+                "points": names,
+                "created_at": row["created_at"] or "",
+            })
+        return out
+
+    def add_point_combo(self, name: str, note: str, points: List[str]) -> int:
+        """保存一个本工程专属的 JC 点组合，返回组合 id。"""
+        name = (name or "").strip()
+        if not name:
+            raise ProjectError("组合名称不能为空")
+        names: List[str] = []
+        seen = set()
+        for p in points or []:
+            s = str(p).strip()
+            if s and s not in seen:
+                seen.add(s)
+                names.append(s)
+        if not names:
+            raise ProjectError("请至少选择一个监测点")
+        names.sort(key=point_seq)
+        row = self.conn.execute("SELECT id FROM point_combos WHERE name=?", (name,)).fetchone()
+        if row is not None:
+            raise ProjectError(f"已存在同名组合“{name}”，请更换名称")
+        now = _dt.datetime.now().isoformat(timespec="seconds")
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO point_combos(name, note, points, created_at) VALUES(?,?,?,?)",
+                (name, (note or "").strip(), json.dumps(names, ensure_ascii=False), now),
+            )
+        self.touch()
+        return int(cur.lastrowid)
